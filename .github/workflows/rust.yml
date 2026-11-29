@@ -19,7 +19,18 @@ env:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux x86_64
+            os: ubuntu-latest
+          - name: Linux ARM64
+            os: ubuntu-24.04-arm
+          - name: macOS ARM64
+            os: macos-latest
 
     defaults:
       run:
@@ -30,10 +41,14 @@ jobs:
       with:
         ref: ${{ inputs.ref }}
         submodules: true
-    - name: Install dependencies
+    - name: Install dependencies (Linux)
+      if: runner.os == 'Linux'
       run: |
         sudo apt-get update
         sudo apt-get install -y ffmpeg
+    - name: Install dependencies (macOS)
+      if: runner.os == 'macOS'
+      run: brew install ffmpeg
     - name: Build
       run: cargo build --verbose
     - name: Run tests
