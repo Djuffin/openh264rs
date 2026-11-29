@@ -23,7 +23,7 @@ jobs:
       sha: ${{ steps.bump.outputs.sha }}
 
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v6
       with:
         ref: main
         submodules: false

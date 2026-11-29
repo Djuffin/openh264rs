@@ -37,7 +37,7 @@ jobs:
         working-directory: openh264rs
 
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v6
       with:
         ref: ${{ inputs.ref }}
         submodules: true
