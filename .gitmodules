@@ -1,0 +1,4 @@
+[submodule "openh264rs"]
+	path = openh264rs
+	url = https://chromium.googlesource.com/chromium/third_party/openh264rs
+	branch = main
