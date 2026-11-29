@@ -2,8 +2,8 @@ name: Update Submodule
 
 on:
   schedule:
-    # Check for upstream activity every 15 minutes
-    - cron: '*/15 * * * *'
+    # Check every 15 minutes on off-peak minutes to avoid :00/:15/:30/:45 congestion
+    - cron: '7,22,37,52 * * * *'
   workflow_dispatch:
 
 permissions:
