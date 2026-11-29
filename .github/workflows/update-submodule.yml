@@ -1,0 +1,73 @@
+name: Update Submodule
+
+on:
+  schedule:
+    # Check for upstream activity every 15 minutes
+    - cron: '*/15 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: update-submodule
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      updated: ${{ steps.bump.outputs.updated }}
+      sha: ${{ steps.bump.outputs.sha }}
+
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        ref: main
+        submodules: false
+
+    - name: Check and update openh264rs submodule
+      id: bump
+      run: |
+        SUBMODULE_URL=$(git config --file .gitmodules --get submodule.openh264rs.url)
+        SUBMODULE_BRANCH=$(git config --file .gitmodules --get submodule.openh264rs.branch)
+        CURRENT_SHA=$(git rev-parse HEAD:openh264rs)
+        UPSTREAM_SHA=$(git ls-remote "$SUBMODULE_URL" "refs/heads/${SUBMODULE_BRANCH}" | awk '{print $1}')
+
+        if [ -z "$UPSTREAM_SHA" ]; then
+          echo "Failed to resolve upstream ref refs/heads/${SUBMODULE_BRANCH}"
+          exit 1
+        fi
+
+        if [ "$CURRENT_SHA" = "$UPSTREAM_SHA" ]; then
+          echo "No upstream changes in openh264rs (${CURRENT_SHA})."
+          echo "updated=false" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+
+        echo "Upstream moved: ${CURRENT_SHA} -> ${UPSTREAM_SHA}"
+        git init --bare /tmp/openh264rs-meta
+        git -C /tmp/openh264rs-meta fetch --depth=1 --filter=blob:none "$SUBMODULE_URL" "refs/heads/${SUBMODULE_BRANCH}" || \
+          git -C /tmp/openh264rs-meta fetch --depth=1 "$SUBMODULE_URL" "refs/heads/${SUBMODULE_BRANCH}"
+
+        NEW_SUB_SHA=$(git -C /tmp/openh264rs-meta rev-parse FETCH_HEAD)
+        NEW_SUB_SHORT=$(git -C /tmp/openh264rs-meta rev-parse --short FETCH_HEAD)
+        NEW_SUB_SUBJECT=$(git -C /tmp/openh264rs-meta log -1 --format=%s FETCH_HEAD)
+
+        git update-index --cacheinfo "160000,${NEW_SUB_SHA},openh264rs"
+        git config user.name "github-actions[bot]"
+        git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+        git commit -m "Update openh264rs submodule to ${NEW_SUB_SHORT}" -m "${NEW_SUB_SUBJECT}"
+        git push origin HEAD:main
+
+        echo "updated=true" >> "$GITHUB_OUTPUT"
+        echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+  test:
+    needs: update
+    if: needs.update.outputs.updated == 'true'
+    uses: ./.github/workflows/rust.yml
+    with:
+      ref: ${{ needs.update.outputs.sha }}
