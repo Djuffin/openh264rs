@@ -27,10 +27,16 @@ jobs:
         include:
           - name: Linux x86_64
             os: ubuntu-latest
+          - name: Linux x86 (32-bit)
+            os: ubuntu-latest
+            target: i686-unknown-linux-gnu
           - name: Linux ARM64
             os: ubuntu-24.04-arm
           - name: macOS ARM64
             os: macos-latest
+          - name: Windows x86 (32-bit)
+            os: windows-latest
+            target: i686-pc-windows-msvc
 
     defaults:
       run:
@@ -41,15 +47,29 @@ jobs:
       with:
         ref: ${{ inputs.ref }}
         submodules: true
+    - name: Add Rust target
+      if: matrix.target
+      run: rustup target add ${{ matrix.target }}
     - name: Install dependencies (Linux)
       if: runner.os == 'Linux'
       run: |
         sudo apt-get update
         sudo apt-get install -y ffmpeg
+    - name: Install 32-bit toolchain (Linux x86)
+      if: matrix.target == 'i686-unknown-linux-gnu'
+      run: |
+        sudo apt-get install -y gcc-multilib g++-multilib
+        printf '#!/bin/sh\nexec g++ -m32 "$@"\n' | sudo tee /usr/local/bin/g++-m32 >/dev/null
+        sudo chmod +x /usr/local/bin/g++-m32
+        echo "CXX=/usr/local/bin/g++-m32" >> "$GITHUB_ENV"
+        echo "HOST_CXX=g++" >> "$GITHUB_ENV"
     - name: Install dependencies (macOS)
       if: runner.os == 'macOS'
       run: brew install ffmpeg
+    - name: Install dependencies (Windows)
+      if: runner.os == 'Windows'
+      run: choco install ffmpeg -y --no-progress
     - name: Build
-      run: cargo build --verbose
+      run: cargo build ${{ matrix.target && format('--target {0}', matrix.target) || '' }} --verbose
     - name: Run tests
-      run: cargo test --verbose
+      run: cargo test ${{ matrix.target && format('--target {0}', matrix.target) || '' }} --verbose
