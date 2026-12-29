@@ -130,9 +130,7 @@ pub use crate::encoder::set_mb_syn_cabac::{
 // `BsAlign` — svc_enc_golomb.h:112.
 use crate::encoder::encoder_context::sWelsEncCtx;
 use crate::encoder::set_mb_syn_cabac::WelsCabacContextInit;
-use crate::encoder::svc_set_mb_syn_cavlc::{
-    ENC_RETURN_SUCCESS, ENC_RETURN_VLCOVERFLOWFOUND, MAX_MACROBLOCK_SIZE_IN_BYTE_x2,
-};
+use crate::encoder::svc_set_mb_syn_cavlc::{ENC_RETURN_SUCCESS, ENC_RETURN_VLCOVERFLOWFOUND};
 pub use crate::encoder::vlc_encoder::BsAlign;
 use crate::safe::mb_grid::{MbSplit, MbWindow};
 
@@ -1251,11 +1249,7 @@ pub fn WelsSpatialWriteMbSynCabac(
         return iRet;
     }
 
-    let pCabacCtx = &pSlice.sCabacCtx;
-    let end_limit = pCabacCtx.out.buf_end.min(buf.len());
-    if pCabacCtx.is_overflow()
-        || end_limit < pCabacCtx.out.buf_cur + 1 + MAX_MACROBLOCK_SIZE_IN_BYTE_x2
-    {
+    if pSlice.sCabacCtx.is_overflow() {
         return ENC_RETURN_VLCOVERFLOWFOUND;
     }
 

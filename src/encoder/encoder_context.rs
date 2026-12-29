@@ -743,32 +743,11 @@ impl sWelsEncCtx {
         (&mut pWelsSvcRc[kiDid], layer)
     }
 
-    /// The frame bitstream's write cursor — `pFrameBs + iPosBsBuffer`. See
-    /// [`frame_bs`](Self::frame_bs) for why the return is raw.
-    ///
-    /// `wrapping_add` rather than `.add`: the same address without an in-bounds claim,
-    /// which the `debug_assert` below makes instead.
-    #[inline]
-    pub fn frame_bs_cur(&self) -> *mut u8 {
-        let root = self.frame_bs();
-        if root.is_null() {
-            return std::ptr::null_mut();
-        }
-        let kiPos = self.iPosBsBuffer;
-        debug_assert!(
-            kiPos >= 0 && (kiPos as usize) <= self.pFrameBs.len(),
-            "frame bitstream cursor {kiPos} is outside the buffer"
-        );
-        root.wrapping_add(kiPos as usize)
-    }
-
     /// The frame bitstream buffer's root.
     ///
-    /// The return is raw because of the C ABI: three call sites store it into
-    /// `SLayerBSInfo::pBsBuf` (`codec_app_def.h:640` — `unsigned char* pBsBuf`), a public
-    /// member of a struct this library hands to the application. The value crosses the
-    /// boundary, so it cannot carry a lifetime. Same for
-    /// [`frame_bs_cur`](Self::frame_bs_cur).
+    /// The return is raw because of the C ABI: `SLayerBSInfo::pBsBuf`
+    /// (`codec_app_def.h:640` — `unsigned char* pBsBuf`) crosses the boundary,
+    /// so it cannot carry a lifetime.
     ///
     /// An empty buffer answers null: `Vec::as_ptr` on an empty `Vec` answers a dangling
     /// non-null address, so this branch is load-bearing.
@@ -780,16 +759,124 @@ impl sWelsEncCtx {
         self.pFrameBs.as_ptr() as *mut u8
     }
 
-    /// The frame bitstream from the write cursor to the end —
-    /// [`frame_bs_cur`](Self::frame_bs_cur)'s safe twin. `None` for no buffer, or a cursor
-    /// past its end.
-    #[inline]
-    pub fn frame_bs_tail_mut(&mut self) -> Option<&mut [u8]> {
+    /// Fallibly ensures `pFrameBs` has at least `extra_bytes` available past
+    /// `iPosBsBuffer`.
+    ///
+    /// Returns `Err(())` if `pFrameBs` is empty (unallocated), `iPosBsBuffer` is
+    /// negative or out of bounds, the required size exceeds `MAX_FRAME_BS_SIZE`,
+    /// or allocation fails.
+    pub fn ensure_frame_bs(&mut self, extra_bytes: usize) -> Result<(), ()> {
         let kiPos = self.iPosBsBuffer;
-        if self.pFrameBs.is_empty() || kiPos < 0 || (kiPos as usize) > self.pFrameBs.len() {
-            return None;
+        let old_len = self.pFrameBs.len();
+        if old_len == 0 || kiPos < 0 || (kiPos as usize) > old_len {
+            return Err(());
         }
-        Some(&mut self.pFrameBs[kiPos as usize..])
+        let pos = kiPos as usize;
+        let min_len = pos.checked_add(extra_bytes).ok_or(())?;
+        if min_len <= old_len {
+            return Ok(());
+        }
+        crate::try_grow_zeroed(
+            &mut self.pFrameBs,
+            pos,
+            min_len,
+            crate::encoder::nal_encap::MAX_FRAME_BS_SIZE,
+        )?;
+        Ok(())
+    }
+
+    /// Fallibly ensures `pOut.sNalList` and `pOut.sNalLen` each hold at least
+    /// `min_nals` entries (1.5x growth, capped at `i32::MAX`), leaving
+    /// `iNalLenBase` unchanged.
+    pub fn ensure_nal_slots(&mut self, min_nals: usize) -> Result<(), ()> {
+        let pOut = self.pOut.as_deref_mut().ok_or(())?;
+        let old_nal_len = pOut.sNalLen.len();
+        let cur_len = pOut.sNalList.len().min(old_nal_len);
+        if min_nals <= cur_len {
+            return Ok(());
+        }
+        let max_nals = i32::MAX as usize;
+        if min_nals > max_nals {
+            return Err(());
+        }
+        let target = cur_len
+            .saturating_add(cur_len >> 1)
+            .max(min_nals)
+            .min(max_nals);
+        // Reserve both before resizing so neither length changes on `Err`.
+        pOut.sNalList
+            .try_reserve(target.saturating_sub(pOut.sNalList.len()))
+            .map_err(|_| ())?;
+        pOut.sNalLen
+            .try_reserve(target.saturating_sub(old_nal_len))
+            .map_err(|_| ())?;
+        pOut.sNalList
+            .resize(target, crate::encoder::nal_encap::SWelsNalRaw::default());
+        pOut.sNalLen.resize(target, 0);
+        Ok(())
+    }
+
+    /// Ensures `pOut.sNalList[iNalIndex]` exists, then calls `WelsLoadNal`.
+    pub fn load_nal(&mut self, nal_type: i32, nal_ref_idc: i32) -> Result<(), ()> {
+        let idx = usize::try_from(self.out_opt().ok_or(())?.iNalIndex).map_err(|_| ())?;
+        let min_nals = idx.checked_add(1).ok_or(())?;
+        self.ensure_nal_slots(min_nals)?;
+        crate::encoder::nal_encap::WelsLoadNal(self.out_mut(), nal_type, nal_ref_idc);
+        Ok(())
+    }
+
+    /// Ensures `pOut.sNalLen[iNalLenBase + idx]` exists, then stores `len`.
+    pub fn set_nal_len(&mut self, idx: usize, len: i32) -> Result<(), ()> {
+        let slot = self
+            .out_opt()
+            .ok_or(())?
+            .iNalLenBase
+            .checked_add(idx)
+            .ok_or(())?;
+        let min_nals = slot.checked_add(1).ok_or(())?;
+        self.ensure_nal_slots(min_nals)?;
+        self.out_mut().set_nal_len_at(idx, len);
+        Ok(())
+    }
+
+    /// Encapsulates `pOut.sNalList[nal_idx]` into `pFrameBs` at `iPosBsBuffer`,
+    /// growing `pFrameBs` when needed. Does not advance `iPosBsBuffer` or store
+    /// `*out_len` into `sNalLen`.
+    pub fn encode_nal_to_frame_bs(
+        &mut self,
+        nal_idx: usize,
+        ext: Option<&crate::common::wels_common_defs::SNalUnitHeaderExt>,
+        out_len: &mut i32,
+    ) -> i32 {
+        *out_len = 0;
+        let Some(raw) = self
+            .pOut
+            .as_deref()
+            .and_then(|pOut| pOut.sNalList.get(nal_idx).copied())
+        else {
+            return crate::encoder::error_code::ENC_RETURN_UNEXPECTED;
+        };
+        if raw.iStartPos >= 0 && raw.iPayloadSize >= 0 {
+            let Some(min_req) = crate::encoder::nal_encap::encoded_nal_min_buf_len(&raw) else {
+                return ENC_RETURN_MEMALLOCERR;
+            };
+            if self.ensure_frame_bs(min_req).is_err() {
+                return ENC_RETURN_MEMALLOCERR;
+            }
+        }
+        let Self {
+            pOut,
+            pFrameBs,
+            iPosBsBuffer,
+            ..
+        } = self;
+        let Some(kpOut) = pOut.as_deref() else {
+            return crate::encoder::error_code::ENC_RETURN_UNEXPECTED;
+        };
+        let kiPos = *iPosBsBuffer as usize;
+        let pDstTail =
+            (*iPosBsBuffer >= 0 && kiPos <= pFrameBs.len()).then(|| &mut pFrameBs[kiPos..]);
+        crate::encoder::nal_encap::WelsEncodeNal(&raw, &kpOut.sBsBuffer[..], ext, pDstTail, out_len)
     }
 
     /// The encoder's coding parameters — `pCtx->pSvcParam`. Callers that have to test
@@ -1069,17 +1156,14 @@ pub struct sWelsEncCtx {
     pub pOut: Option<Box<SWelsEncoderOutput>>,
     /// The frame's output bitstream — the encoder's one arena of bytes. Every NAL the
     /// frame emits is written into it at `iPosBsBuffer`, and `SLayerBSInfo::pBsBuf` holds
-    /// cursors into it that outlive the call that made them. Root:
-    /// [`sWelsEncCtx::frame_bs`]; the write cursor: [`sWelsEncCtx::frame_bs_cur`].
+    /// pointers into it stamped from [`sWelsEncCtx::frame_bs`] once encoding succeeds.
     ///
     /// Zero-filled at allocation. Every read of it sits behind the write cursor:
     /// `iPosBsBuffer` only advances past bytes a NAL writer has just written, and
     /// `pOut->iNalLen` bounds every read back.
     pub pFrameBs: Vec<u8>,
-    pub iFrameBsSize: i32,
     pub iPosBsBuffer: i32,
     pub sSpatialIndexMap: [SSpatialPicIndex; MAX_DEPENDENCY_LAYER],
-    pub iSliceBufferSize: [i32; MAX_DEPENDENCY_LAYER],
     pub bRefOfCurTidIsLtr: [[bool; MAX_TEMPORAL_LEVEL]; MAX_DEPENDENCY_LAYER],
     pub iActiveThreadsNum: i16,
     /// One row per dependency layer. Root: [`ctx_dq_idc_map`].
@@ -1192,13 +1276,11 @@ impl sWelsEncCtx {
             // ---- output bitstream ------------------------------------------------
             pOut: None,
             pFrameBs: Vec::new(),
-            iFrameBsSize: 0, // paired with pFrameBs
             iPosBsBuffer: 0, // the write cursor into it, rewound per AU
 
             // The spatial pool's per-layer index map. `SSpatialPicIndex::default()`
             // is `{ pSrc: None, iDid: 0 }`.
             sSpatialIndexMap: [SSpatialPicIndex::default(); MAX_DEPENDENCY_LAYER],
-            iSliceBufferSize: [0; MAX_DEPENDENCY_LAYER],
             // Whether the reference for this (did, tid) is a long-term one; false until a
             // reference exists at all.
             bRefOfCurTidIsLtr: [[false; MAX_TEMPORAL_LEVEL]; MAX_DEPENDENCY_LAYER],
@@ -1350,6 +1432,7 @@ pub fn InitBitStream(pEncCtx: &mut sWelsEncCtx) {
     };
     pOut.iNalIndex = 0;
     pOut.iLayerBsIndex = 0;
+    pOut.iNalLenBase = 0;
 
     pOut.sBsWrite = BsWriter::new();
     pEncCtx.iPosBsBuffer = 0;
@@ -1541,41 +1624,59 @@ mod tests {
         assert!(ctx.frame_bs().is_null(), "no frame bitstream was installed");
     }
 
-    /// `SLayerBSInfo::pBsBuf` keeps a cursor into `pFrameBs` for the life of a
-    /// layer's bitstream info, while the NAL writers advance `iPosBsBuffer` and write
-    /// through `frame_bs_tail_mut`.
+    /// `frame_bs` returns null before allocation and the buffer root afterward.
     #[test]
-    fn frame_bs_cursors_are_siblings() {
+    fn frame_bs_returns_null_when_empty_and_root_when_allocated() {
         let mut ctx = Box::new(sWelsEncCtx::new());
-        // Before `RequestMemorySvc`, both answer null.
         assert!(ctx.frame_bs().is_null());
-        assert!(ctx.frame_bs_cur().is_null());
-        assert!(ctx.frame_bs_tail_mut().is_none());
 
         ctx.pFrameBs = vec![0u8; 64];
-        ctx.iFrameBsSize = 64;
+        assert_eq!(ctx.frame_bs(), ctx.pFrameBs.as_mut_ptr());
+    }
 
-        // `pBsBuf` — the root, stored and kept, as its three call sites do.
-        let stored = ctx.frame_bs();
-        assert!(!stored.is_null());
+    #[test]
+    fn ensure_frame_bs_grows_and_rejects_invalid_state() {
+        let mut ctx = Box::new(sWelsEncCtx::new());
+        assert_eq!(ctx.ensure_frame_bs(16), Err(()));
 
-        for i in 0..8i32 {
-            ctx.iPosBsBuffer = i;
-            assert_eq!(ctx.frame_bs_cur(), stored.wrapping_add(i as usize));
-            ctx.frame_bs_tail_mut().expect("tail slice")[0] = 0xA0 | i as u8;
-        }
+        ctx.pFrameBs = (0..16u8).collect();
+        ctx.iPosBsBuffer = 10;
+        let old = ctx.frame_bs();
+
+        assert_eq!(ctx.ensure_frame_bs(6), Ok(()));
+        assert_eq!(ctx.frame_bs(), old);
+
+        assert_eq!(ctx.ensure_frame_bs(40), Ok(()));
+        assert!(ctx.pFrameBs.len() >= 50);
+        assert_eq!(&ctx.pFrameBs[..10], &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+        assert!(ctx.pFrameBs[10..].iter().all(|&b| b == 0));
+
         assert_eq!(
-            ctx.pFrameBs[0], 0xA0,
-            "the stored root still matches index 0"
+            ctx.ensure_frame_bs(crate::encoder::nal_encap::MAX_FRAME_BS_SIZE),
+            Err(())
         );
-        ctx.iPosBsBuffer = 8;
-        assert_eq!(ctx.frame_bs_cur(), stored.wrapping_add(8));
-        ctx.frame_bs_tail_mut().expect("tail slice")[0] = 0x5A;
-        assert_eq!(ctx.pFrameBs[8], 0x5A);
+        for bad in [-1, ctx.pFrameBs.len() as i32 + 1] {
+            ctx.iPosBsBuffer = bad;
+            assert_eq!(ctx.ensure_frame_bs(1), Err(()));
+        }
+    }
 
-        // The whole buffer reads back through the container.
-        assert_eq!(&ctx.pFrameBs[..4], &[0xA0, 0xA1, 0xA2, 0xA3]);
-        assert_eq!(ctx.pFrameBs.len(), ctx.iFrameBsSize as usize);
+    #[test]
+    fn ensure_nal_slots_grows_and_rejects_overflow() {
+        let mut ctx = Box::new(sWelsEncCtx::new());
+        ctx.pOut = Some(SWelsEncoderOutput::try_new_boxed(16, 2).unwrap());
+        assert_eq!(ctx.set_nal_len(0, 10), Ok(()));
+        assert_eq!(ctx.set_nal_len(1, 20), Ok(()));
+
+        // Simulate `AdvanceLayerBsInfo` landing right at `sNalLen.len()`.
+        ctx.out_mut().advance_nal_len_base(2);
+        assert_eq!(ctx.set_nal_len(0, 30), Ok(()));
+
+        let out = ctx.out();
+        assert_eq!(out.sNalList.len(), out.sNalLen.len());
+        assert!(out.sNalLen.len() >= 3);
+        assert_eq!(&out.sNalLen[..3], &[10, 20, 30]);
+        assert_eq!(ctx.ensure_nal_slots(i32::MAX as usize + 1), Err(()));
     }
 
     /// `sWelsEncCtx::new()` reproduces the zeroed initial state across all fields,
@@ -1631,10 +1732,8 @@ mod tests {
             iPpsNum,
             pOut,
             pFrameBs,
-            iFrameBsSize,
             iPosBsBuffer,
             sSpatialIndexMap,
-            iSliceBufferSize,
             bRefOfCurTidIsLtr,
             iActiveThreadsNum,
             pDqIdcMap,
@@ -1699,14 +1798,12 @@ mod tests {
         assert_eq!(*iPpsNum, 0);
         assert!(pOut.is_none());
         assert!(pFrameBs.is_empty());
-        assert_eq!(*iFrameBsSize, 0);
         assert_eq!(*iPosBsBuffer, 0);
         assert!(
             sSpatialIndexMap
                 .iter()
                 .all(|e| e.pSrc.is_none() && e.iDid == 0)
         );
-        assert_eq!(*iSliceBufferSize, [0; MAX_DEPENDENCY_LAYER]);
         assert_eq!(
             *bRefOfCurTidIsLtr,
             [[false; MAX_TEMPORAL_LAYER_NUM]; MAX_DEPENDENCY_LAYER]

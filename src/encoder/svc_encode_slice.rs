@@ -47,7 +47,7 @@ use crate::encoder::picture::{
     SrcPicId, TakenPicData, split_planes_by_mb_rows, split_planes_by_mb_rows_into,
 };
 use crate::safe::plane::PlaneCursor;
-use crate::{MAX_LAYER_NUM_OF_FRAME, SFrameBSInfo, SSliceArgument, SliceMode};
+use crate::{SSliceArgument, SliceMode};
 use std::sync::atomic::{AtomicI32, AtomicU16, Ordering};
 
 // ============================================================================
@@ -158,7 +158,6 @@ pub use crate::common::wels_common_defs::EWelsNalUnitType;
 use crate::encoder::paraset_strategy::CWelsParametersetIdStrategyObj;
 pub use crate::encoder::set_mb_syn_cabac::SCabacCtx;
 use crate::encoder::svc_motion_estimate::SeaScratch;
-pub use crate::encoder::svc_set_mb_syn_cavlc::MAX_MACROBLOCK_SIZE_IN_BYTE_x2;
 pub use crate::safe::bits::BsWriter;
 use crate::safe::mb_grid::MbArray;
 use crate::safe::mvd_cost::MvdCostCursor;
@@ -199,8 +198,8 @@ impl SSlice {
         Self {
             // Per-macroblock scratch: every array is written before it is read.
             sMbCacheInfo: SMbCache::default(),
-            // The slice's own bitstream: `InitSliceBsBuffer` sets `uiSize` and either
-            // allocates `pBs` (`Some`) or leaves it `None` (the frame writer's slot).
+            // The slice's own bitstream: `InitSliceBsBuffer` either allocates
+            // `pBs` (`Some`) or leaves it `None` (the frame writer's slot).
             sSliceBs: SWelsSliceBs::default(),
             // Filled from the base slice by `InitSliceHeadWithBase` every frame.
             sSliceHeaderExt: SSliceHeaderExt::default(),
@@ -937,8 +936,6 @@ impl Default for SDqLayer {
     }
 }
 
-pub use crate::encoder::nal_encap::SWelsNalRaw;
-
 pub use crate::encoder::encoder_context::SWelsFuncPtrList;
 
 pub use crate::encoder::rc::SWelsSvcRc;
@@ -972,7 +969,7 @@ pub use crate::encoder::slice_multi_threading::SSliceCtx;
 pub type PWelsCodingSliceFunc = fn(
     pCtx: &sWelsEncCtx,
     pSlice: &mut SSlice,
-    pSliceBsBuf: &mut [u8],
+    pSliceBsBuf: &mut Vec<u8>,
     pCtxOutBs: &mut Option<&mut BsWriter>,
     // The macroblock records this slice may write, carried like the bitstream
     // pair above: on the fork side from the pre-fork carve over the slice
@@ -1678,10 +1675,48 @@ pub fn WelsInitInterMDStruc<'a>(
     pMd.iBlock8x8StaticIdc.fill(0);
 }
 
+const SLICE_HEADER_HEADROOM: usize = 1024;
+const MB_HEADROOM_CAVLC: usize = 4096;
+pub(crate) const MB_HEADROOM_CABAC: usize = 8192;
+const SLICE_END_HEADROOM: usize = 64;
+
+/// Ensures `pSliceBsBuf` has at least `headroom` bytes free past the active
+/// writer's byte cursor (plus any pending CABAC low-register and deferred
+/// renormalization bits that have not yet been flushed into `buf`), updating
+/// `sCabacCtx.out.buf_end` when CABAC is active.
+#[inline]
+fn ensure_slice_bs_headroom(
+    pSlice: &mut SSlice,
+    pSliceBsBuf: &mut Vec<u8>,
+    pCtxOutBs: Option<&BsWriter>,
+    cabac_active: bool,
+    headroom: usize,
+) -> Result<(), ()> {
+    let (pos, needed) = if cabac_active {
+        let pending_bits = (pSlice.sCabacCtx.m_iLowBitCnt.max(0) as usize)
+            .checked_add(pSlice.sCabacCtx.m_iRenormCnt.max(0) as usize)
+            .ok_or(())?;
+        let pending_bytes = pending_bits / 8 + 8;
+        (
+            pSlice.sCabacCtx.out.buf_cur,
+            headroom.checked_add(pending_bytes).ok_or(())?,
+        )
+    } else {
+        (
+            slice_bs_writer_ref(&pSlice.sSliceBs, pCtxOutBs).pos(),
+            headroom,
+        )
+    };
+    if crate::encoder::nal_encap::ensure_rbsp_headroom(pSliceBsBuf, pos, needed)? && cabac_active {
+        pSlice.sCabacCtx.out.buf_end = pSliceBsBuf.len();
+    }
+    Ok(())
+}
+
 pub fn WelsISliceMdEnc<const DYNAMIC: bool>(
     pEncCtx: &sWelsEncCtx,
     pSlice: &mut SSlice,
-    pSliceBsBuf: &mut [u8],
+    pSliceBsBuf: &mut Vec<u8>,
     pCtxOutBs: &mut Option<&mut BsWriter>,
     pMbs: &mut crate::safe::mb_grid::MbWindow<'_, SMB>,
     bands: &mut SlicePicBands<'_>,
@@ -1721,7 +1756,7 @@ pub fn WelsISliceMdEnc<const DYNAMIC: bool>(
         crate::encoder::svc_set_mb_syn_cabac::WelsInitSliceCabac(
             pEncCtx,
             pSlice,
-            &mut *pSliceBsBuf,
+            pSliceBsBuf.as_mut_slice(),
             &mut *pCtxOutBs,
         );
         sDss.iStartPos = 0;
@@ -1730,9 +1765,31 @@ pub fn WelsISliceMdEnc<const DYNAMIC: bool>(
         sDss.iStartPos = slice_bs_writer(&mut pSlice.sSliceBs, pCtxOutBs).bits_pos();
     }
 
+    let mb_headroom = if kbCabac {
+        MB_HEADROOM_CABAC
+    } else {
+        MB_HEADROOM_CAVLC
+    };
     loop {
+        if ensure_slice_bs_headroom(
+            pSlice,
+            pSliceBsBuf,
+            pCtxOutBs.as_deref(),
+            kbCabac,
+            mb_headroom,
+        )
+        .is_err()
+        {
+            return ENC_RETURN_MEMALLOCERR;
+        }
         if DYNAMIC || !kbCabac {
-            StashMbStatusOfSlice(func_list, pSlice, pSliceBsBuf, pCtxOutBs, &mut sDss);
+            StashMbStatusOfSlice(
+                func_list,
+                pSlice,
+                pSliceBsBuf.as_mut_slice(),
+                pCtxOutBs,
+                &mut sDss,
+            );
         }
         iCurMbIdx = iNextMbIdx;
         pMbs.set_cur(iCurMbIdx as usize);
@@ -1761,7 +1818,7 @@ pub fn WelsISliceMdEnc<const DYNAMIC: bool>(
             pSlice,
             pMbs,
             bands,
-            pSliceBsBuf,
+            pSliceBsBuf.as_mut_slice(),
             pCtxOutBs,
             &mut sDss,
             kbCabac,
@@ -1917,6 +1974,12 @@ fn StashPopMbStatusOfSlice(
         &mut pSlice.sCabacCtx,
     );
     pSlice.uiLastMbQp = sDss.uiLastMbQp;
+    if matches!(
+        func_list.eEntropyCoder,
+        crate::encoder::wels_func_ptr_def::EntropyCoder::Cabac
+    ) {
+        pSlice.sCabacCtx.out.buf_end = pSliceBsBuf.len();
+    }
 }
 
 /// The macroblock's three read-only reference plane cursors and side info, once:
@@ -2039,7 +2102,7 @@ pub fn WelsMdInterMbLoop<'a, const DYNAMIC: bool>(
     pSlice: &mut SSlice,
     pWelsMd: &mut SWelsMD<'a>,
     kiSliceFirstMbXY: i32,
-    pSliceBsBuf: &mut [u8],
+    pSliceBsBuf: &mut Vec<u8>,
     pCtxOutBs: &mut Option<&mut BsWriter>,
     pMbs: &mut crate::safe::mb_grid::MbWindow<'_, SMB>,
     bands: &mut SlicePicBands<'_>,
@@ -2081,7 +2144,7 @@ pub fn WelsMdInterMbLoop<'a, const DYNAMIC: bool>(
         crate::encoder::svc_set_mb_syn_cabac::WelsInitSliceCabac(
             pEncCtx,
             pSlice,
-            &mut *pSliceBsBuf,
+            pSliceBsBuf.as_mut_slice(),
             &mut *pCtxOutBs,
         );
         sDss.iStartPos = 0;
@@ -2091,9 +2154,31 @@ pub fn WelsMdInterMbLoop<'a, const DYNAMIC: bool>(
     }
     pSlice.iMbSkipRun = 0;
 
+    let mb_headroom = if kbCabac {
+        MB_HEADROOM_CABAC
+    } else {
+        MB_HEADROOM_CAVLC
+    };
     loop {
+        if ensure_slice_bs_headroom(
+            pSlice,
+            pSliceBsBuf,
+            pCtxOutBs.as_deref(),
+            kbCabac,
+            mb_headroom,
+        )
+        .is_err()
+        {
+            return ENC_RETURN_MEMALLOCERR;
+        }
         if DYNAMIC || !kbCabac {
-            StashMbStatusOfSlice(func_list, pSlice, pSliceBsBuf, pCtxOutBs, &mut sDss);
+            StashMbStatusOfSlice(
+                func_list,
+                pSlice,
+                pSliceBsBuf.as_mut_slice(),
+                pCtxOutBs,
+                &mut sDss,
+            );
         }
         iCurMbIdx = iNextMbIdx;
         pMbs.set_cur(iCurMbIdx as usize);
@@ -2118,7 +2203,7 @@ pub fn WelsMdInterMbLoop<'a, const DYNAMIC: bool>(
             pMd,
             pMbs,
             bands,
-            pSliceBsBuf,
+            pSliceBsBuf.as_mut_slice(),
             pCtxOutBs,
             &mut sDss,
             func_list,
@@ -2184,9 +2269,20 @@ pub fn WelsMdInterMbLoop<'a, const DYNAMIC: bool>(
     }
 
     if pSlice.iMbSkipRun > 0 {
+        if ensure_slice_bs_headroom(
+            pSlice,
+            pSliceBsBuf,
+            pCtxOutBs.as_deref(),
+            false,
+            SLICE_END_HEADROOM,
+        )
+        .is_err()
+        {
+            return ENC_RETURN_MEMALLOCERR;
+        }
         let kiMbSkipRun = pSlice.iMbSkipRun as u32;
         BsWriteUE(
-            &mut *pSliceBsBuf,
+            pSliceBsBuf.as_mut_slice(),
             slice_bs_writer(&mut pSlice.sSliceBs, pCtxOutBs),
             kiMbSkipRun,
         );
@@ -2198,7 +2294,7 @@ pub fn WelsMdInterMbLoop<'a, const DYNAMIC: bool>(
 pub fn WelsPSliceMdEnc<const DYNAMIC: bool>(
     pEncCtx: &sWelsEncCtx,
     pSlice: &mut SSlice,
-    pSliceBsBuf: &mut [u8],
+    pSliceBsBuf: &mut Vec<u8>,
     pCtxOutBs: &mut Option<&mut BsWriter>,
     pMbs: &mut crate::safe::mb_grid::MbWindow<'_, SMB>,
     bands: &mut SlicePicBands<'_>,
@@ -2231,7 +2327,7 @@ pub fn WelsPSliceMdEnc<const DYNAMIC: bool>(
 pub fn WelsCodePSlice<const DYNAMIC: bool>(
     pEncCtx: &sWelsEncCtx,
     pSlice: &mut SSlice,
-    pSliceBsBuf: &mut [u8],
+    pSliceBsBuf: &mut Vec<u8>,
     pCtxOutBs: &mut Option<&mut BsWriter>,
     pMbs: &mut crate::safe::mb_grid::MbWindow<'_, SMB>,
     bands: &mut SlicePicBands<'_>,
@@ -2291,7 +2387,7 @@ pub fn WelsCodeOneSlice(
     pEncCtx: &sWelsEncCtx,
     pCurSlice: &mut SSlice,
     _kiNalType: i32,
-    pSliceBsBuf: &mut [u8],
+    pSliceBsBuf: &mut Vec<u8>,
     pCtxOutBs: &mut Option<&mut BsWriter>,
     pMbs: &mut crate::safe::mb_grid::MbWindow<'_, SMB>,
     bands: &mut SlicePicBands<'_>,
@@ -2343,18 +2439,30 @@ pub fn WelsCodeOneSlice(
         }
     }
 
+    if ensure_slice_bs_headroom(
+        pCurSlice,
+        pSliceBsBuf,
+        pCtxOutBs.as_deref(),
+        false,
+        SLICE_HEADER_HEADROOM,
+    )
+    .is_err()
+    {
+        return ENC_RETURN_MEMALLOCERR;
+    }
+
     let ext_hdr_idx = if pCurSlice.bSliceHeaderExtFlag { 1 } else { 0 };
     (g_pWelsWriteSliceHeader[ext_hdr_idx])(
         pEncCtx,
         pCurLayer,
         &mut *pCurSlice,
         pEncCtx.func_list().pParametersetStrategy.as_deref(),
-        &mut *pSliceBsBuf,
+        pSliceBsBuf.as_mut_slice(),
         &mut *pCtxOutBs,
     );
 
     let pBs = slice_bs_writer(&mut pCurSlice.sSliceBs, pCtxOutBs);
-    if pBs.is_overflow() || pSliceBsBuf.len() < pBs.pos() + 1 + MAX_MACROBLOCK_SIZE_IN_BYTE_x2 {
+    if pBs.is_overflow() {
         return ENC_RETURN_VLCOVERFLOWFOUND;
     }
 
@@ -2378,8 +2486,19 @@ pub fn WelsCodeOneSlice(
     }
 
     let bEntropyCodingModeFlag = pEncCtx.param().iEntropyCodingModeFlag != 0;
+    if ensure_slice_bs_headroom(
+        pCurSlice,
+        pSliceBsBuf,
+        pCtxOutBs.as_deref(),
+        bEntropyCodingModeFlag,
+        SLICE_END_HEADROOM,
+    )
+    .is_err()
+    {
+        return ENC_RETURN_MEMALLOCERR;
+    }
     WelsWriteSliceEndSyn(
-        &mut *pSliceBsBuf,
+        pSliceBsBuf.as_mut_slice(),
         slice_bs_writer(&mut pCurSlice.sSliceBs, pCtxOutBs),
         &mut pCurSlice.sCabacCtx,
         bEntropyCodingModeFlag,
@@ -2614,29 +2733,12 @@ pub fn SetSliceBoundaryInfo(
 
 /// `bIndependenceBsBuffer` is recorded as `sSliceBs.pBs` being `Some` or `None`
 /// and nowhere else — `slice_bs_writer` and the chain-top buffer derivations read
-/// it back from there.
-pub fn InitSliceBsBuffer(
-    pSlice: &mut SSlice,
-    bIndependenceBsBuffer: bool,
-    iMaxSliceBufferSize: i32,
-) -> i32 {
-    pSlice.sSliceBs.uiSize = iMaxSliceBufferSize as u32;
+/// it back from there. Independent slice buffers start empty (`Some(Vec::new())`)
+/// and are allocated lazily in `WriteSliceBs` to the combined `1.5x` worst-case
+/// escaped size (4 KiB minimum), then grown by at least `1.5x`.
+pub fn InitSliceBsBuffer(pSlice: &mut SSlice, bIndependenceBsBuffer: bool) {
     pSlice.sSliceBs.uiBsPos = 0;
-
-    if bIndependenceBsBuffer {
-        let Ok(buf) = crate::try_vec_zeroed(iMaxSliceBufferSize.max(0) as usize) else {
-            pSlice.sSliceBs.pBs = None;
-            pSlice.sSliceBs.uiBsSize = 0;
-            return ENC_RETURN_MEMALLOCERR;
-        };
-        pSlice.sSliceBs.pBs = Some(buf);
-        pSlice.sSliceBs.uiBsSize = iMaxSliceBufferSize as u32;
-    } else {
-        pSlice.sSliceBs.pBs = None;
-        pSlice.sSliceBs.uiBsSize = 0;
-    }
-
-    ENC_RETURN_SUCCESS
+    pSlice.sSliceBs.pBs = bIndependenceBsBuffer.then(Vec::new);
 }
 
 /// Releases one slice bank. Each slice's bitstream buffer is its own
@@ -2651,13 +2753,8 @@ pub fn FreeSliceBuffer(pDqLayer: &mut SDqLayer, kiBank: usize) {
 pub fn InitSliceList(
     pBank: &mut SSliceBufferInfo,
     kiMaxSliceNum: i32,
-    kiMaxSliceBufferSize: i32,
     bIndependenceBsBuffer: bool,
 ) -> i32 {
-    if kiMaxSliceBufferSize <= 0 {
-        return ENC_RETURN_UNEXPECTED;
-    }
-
     for iSliceIdx in 0..kiMaxSliceNum {
         let Some(pSlice) = pBank.pSliceBuffer.get_mut(iSliceIdx as usize) else {
             return ENC_RETURN_MEMALLOCERR;
@@ -2668,10 +2765,7 @@ pub fn InitSliceList(
         pSlice.iCountMbNumInSlice = 0;
         pSlice.sSliceHeaderExt.sSliceHeader.iFirstMbInSlice = 0;
 
-        let iRet = InitSliceBsBuffer(pSlice, bIndependenceBsBuffer, kiMaxSliceBufferSize);
-        if iRet != ENC_RETURN_SUCCESS {
-            return iRet;
-        }
+        InitSliceBsBuffer(pSlice, bIndependenceBsBuffer);
     }
 
     ENC_RETURN_SUCCESS
@@ -2694,27 +2788,15 @@ pub fn InitAllSlicesInThread(pCtx: &mut sWelsEncCtx) -> i32 {
     ENC_RETURN_SUCCESS
 }
 
-pub fn InitOneSliceInThread(
-    slice: &mut SSlice,
-    slc_buff_idx: i32,
-    slice_idx: i32,
-    bs_buf_size: usize,
-) {
+pub fn InitOneSliceInThread(slice: &mut SSlice, slc_buff_idx: i32, slice_idx: i32) {
     slice.iSliceIdx = slice_idx;
     slice.uiBufferIdx = slc_buff_idx as u32;
 
     slice.sSliceBs.uiBsPos = 0;
     slice.sSliceBs.iNalIndex = 0;
-    // `uiBufferIdx` above names the thread's bs buffer,
-    // `pThreadBsBuffer[slc_buff_idx]`.
-    slice.sSliceBs.uiSize = bs_buf_size as u32;
 }
 
-pub fn InitSliceThreadInfo(
-    pCtx: &mut sWelsEncCtx,
-    pDqLayer: &mut SDqLayer,
-    kiDlayerIndex: i32,
-) -> i32 {
+pub fn InitSliceThreadInfo(pCtx: &mut sWelsEncCtx, pDqLayer: &mut SDqLayer) -> i32 {
     let iThreadNum = if pCtx.param_opt().is_some() {
         pCtx.param().iMultipleThreadIdc as i32
     } else {
@@ -2740,7 +2822,6 @@ pub fn InitSliceThreadInfo(
         let iRet = InitSliceList(
             &mut pDqLayer.sSliceBufferInfo[iIdx as usize],
             iMaxSliceNum,
-            pCtx.iSliceBufferSize[kiDlayerIndex as usize],
             kbSliceBsBufferFlag,
         );
         if iRet != ENC_RETURN_SUCCESS {
@@ -2775,7 +2856,7 @@ pub fn InitSliceInLayer(
     pDqLayer.bThreadSlcBufferFlag =
         pCtx.param().iMultipleThreadIdc > 1 && kuiSliceMode == SliceMode::SM_SIZELIMITED_SLICE;
 
-    let iRet = InitSliceThreadInfo(pCtx, pDqLayer, kiDlayerIndex);
+    let iRet = InitSliceThreadInfo(pCtx, pDqLayer);
     if iRet != ENC_RETURN_SUCCESS {
         return ENC_RETURN_MEMALLOCERR;
     }
@@ -2854,7 +2935,6 @@ pub fn InitSliceRC(pSlice: &mut SSlice, kiGlobalQp: i32) -> i32 {
 /// and it stays readable across the new slots' writes because `split_at_mut`, taken
 /// after the resize, makes the old and new halves disjoint.
 pub fn ReallocateSliceList(
-    kiMaxSliceBufferSize: i32,
     kbIndependenceBsBuffer: bool,
     kiNumRef0: u8,
     kiGlobalQp: i32,
@@ -2882,15 +2962,12 @@ pub fn ReallocateSliceList(
         pSlice.iCountMbNumInSlice = 0;
         pSlice.sSliceHeaderExt.sSliceHeader.iFirstMbInSlice = 0;
 
-        let mut iRet = InitSliceBsBuffer(pSlice, kbIndependenceBsBuffer, kiMaxSliceBufferSize);
-        if iRet != ENC_RETURN_SUCCESS {
-            return iRet;
-        }
+        InitSliceBsBuffer(pSlice, kbIndependenceBsBuffer);
 
         InitSliceHeadWithBase(pSlice, kpBaseSlice);
         InitSliceRefInfoWithBase(pSlice, kpBaseSlice, kiNumRef0);
 
-        iRet = InitSliceRC(pSlice, kiGlobalQp);
+        let iRet = InitSliceRC(pSlice, kiGlobalQp);
         if iRet != ENC_RETURN_SUCCESS {
             return iRet;
         }
@@ -2977,11 +3054,9 @@ pub fn ReallocateSliceInThread(
         return iRet;
     }
 
-    let kiMaxSliceBufferSize = pCtx.iSliceBufferSize[pCtx.uiDependencyId as usize];
     let kbIndependenceBsBuffer =
         pCtx.param().iMultipleThreadIdc > 1 && kuiSliceMode != SliceMode::SM_SINGLE_SLICE;
     iRet = ReallocateSliceList(
-        kiMaxSliceBufferSize,
         kbIndependenceBsBuffer,
         pCtx.iNumRef0,
         pCtx.iGlobalQp,
@@ -3056,14 +3131,12 @@ pub fn ReallocSliceBuffer(pCtx: &mut sWelsEncCtx) -> i32 {
         return iRet;
     }
 
-    // The callee's four context inputs are scalars, read before the bank's `&mut`.
-    let kiMaxSliceBufferSize = pCtx.iSliceBufferSize[kiCurDid];
+    // The callee's three context inputs are scalars, read before the bank's `&mut`.
     let kbIndependenceBsBuffer =
         pCtx.param().iMultipleThreadIdc > 1 && kuiSliceMode != SliceMode::SM_SINGLE_SLICE;
     let (kiNumRef0, kiGlobalQp) = (pCtx.iNumRef0, pCtx.iGlobalQp);
     let pCurLayer = current_layer_expect_mut(pCtx);
     iRet = ReallocateSliceList(
-        kiMaxSliceBufferSize,
         kbIndependenceBsBuffer,
         kiNumRef0,
         kiGlobalQp,
@@ -3210,83 +3283,11 @@ pub fn ReOrderSliceInLayer(
     CheckAllSliceBuffer(current_layer_expect_mut(pCtx), iEncodeSliceNum)
 }
 
-pub fn GetCurLayerNalCount(pCurDq: &mut SDqLayer, kiCodedSliceNum: i32) -> i32 {
-    let mut iTotalNalCount = 0;
-    for iSliceIdx in 0..kiCodedSliceNum {
-        if let Some(slice) = slice_in_layer_mut(pCurDq, iSliceIdx) {
-            if slice.sSliceBs.uiBsPos > 0 {
-                iTotalNalCount += slice.sSliceBs.iNalIndex;
-            }
-        }
-    }
-    iTotalNalCount
-}
-
-pub fn GetTotalCodedNalCount(pFbi: &mut SFrameBSInfo) -> i32 {
-    let mut iTotalCodedNalCount = 0;
-    for iNalIdx in 0..MAX_LAYER_NUM_OF_FRAME {
-        iTotalCodedNalCount += pFbi.sLayerInfo[iNalIdx].iNalCount;
-    }
-    iTotalCodedNalCount
-}
-
 pub fn GetCurrentSliceNum(pCurDq: &SDqLayer) -> i32 {
     pCurDq.sSliceEncCtx.iSliceNumInFrame.load(Ordering::Relaxed)
 }
 
-/// `FrameBsRealloc` — svc_encode_slice.cpp:1562. `iLbi` indexes
-/// `pFbi.sLayerInfo`.
-pub fn FrameBsRealloc(
-    pCtx: &mut sWelsEncCtx,
-    pFbi: &mut SFrameBSInfo,
-    iLbi: usize,
-    kiMaxSliceNumOld: i32,
-) -> i32 {
-    // The count is a scalar, so the `pOut` borrow ends on this line and the
-    // `param()` reads below are free.
-    let mut iCountNals = pCtx.out().sNalList.len() as i32;
-    let spatial_layers = if pCtx.param_opt().is_some() {
-        pCtx.param().iSpatialLayerNum
-    } else {
-        1
-    };
-    iCountNals += kiMaxSliceNumOld * (spatial_layers + if pCtx.bNeedPrefixNalFlag { 1 } else { 0 });
-
-    // `Vec::resize` keeps the guarantee that the existing `iCountNals` entries
-    // survive at their indices and the new tail is zeroed.
-    let pOut = pCtx.out_mut();
-    pOut.sNalList
-        .resize(iCountNals as usize, SWelsNalRaw::default());
-    pOut.sNalLen
-        .resize_with(iCountNals as usize, || AtomicI32::new(0));
-
-    // The closing loop (`svc_encode_slice.cpp:1589`). The resize moves `sNalLen`, so
-    // every `sLayerInfo[..].pNalLengthInByte` handed out before it is stale and is
-    // re-stamped from the new root, layer by layer.
-    debug_assert!(
-        iLbi < MAX_LAYER_NUM_OF_FRAME,
-        "FrameBsRealloc: layer index {iLbi} is outside pFbi.sLayerInfo"
-    );
-    // Ascending, and the order is load-bearing: each layer's base is the previous
-    // one's plus that layer's NAL count, so the walk must accumulate front to back.
-    // The current layer's base is restored last, so the encoder's own writes continue
-    // where they left off.
-    let mut kiBase = 0usize;
-    for i in 0..=iLbi {
-        pOut.iNalLenBase = kiBase;
-        pFbi.sLayerInfo[i].pNalLengthInByte = pOut.nal_len_ptr();
-        kiBase += pFbi.sLayerInfo[i].iNalCount.max(0) as usize;
-    }
-
-    ENC_RETURN_SUCCESS
-}
-
-pub fn SliceLayerInfoUpdate(
-    pCtx: &mut sWelsEncCtx,
-    pFbi: &mut SFrameBSInfo,
-    iLbi: usize,
-    kuiSliceMode: SliceMode,
-) -> i32 {
+pub fn SliceLayerInfoUpdate(pCtx: &mut sWelsEncCtx, kuiSliceMode: SliceMode) -> i32 {
     let mut iMaxSliceNum = 0;
     for iSlcBuffIdx in 0..pCtx.iActiveThreadsNum {
         iMaxSliceNum +=
@@ -3303,25 +3304,7 @@ pub fn SliceLayerInfoUpdate(
     }
 
     let iActiveThreadsNum = pCtx.iActiveThreadsNum as i32;
-    let mut iRet = ReOrderSliceInLayer(pCtx, kuiSliceMode, iActiveThreadsNum);
-    if iRet != ENC_RETURN_SUCCESS {
-        return iRet;
-    }
-
-    let iCodedSliceNum = GetCurrentSliceNum(current_layer_expect(pCtx));
-    pFbi.sLayerInfo[iLbi].iNalCount =
-        GetCurLayerNalCount(current_layer_expect_mut(pCtx), iCodedSliceNum);
-    let iCodedNalCount = GetTotalCodedNalCount(pFbi);
-
-    if iCodedNalCount > pCtx.out().sNalList.len() as i32 {
-        let iCurMaxSliceNum = current_layer_expect(pCtx).iMaxSliceNum;
-        iRet = FrameBsRealloc(pCtx, pFbi, iLbi, iCurMaxSliceNum);
-        if iRet != ENC_RETURN_SUCCESS {
-            return iRet;
-        }
-    }
-
-    ENC_RETURN_SUCCESS
+    ReOrderSliceInLayer(pCtx, kuiSliceMode, iActiveThreadsNum)
 }
 
 #[cfg(test)]
@@ -3873,15 +3856,15 @@ mod tests {
     /// below `MAX_MACROBLOCK_SIZE_IN_BYTE` (400), so 401 is the finest split the API
     /// allows. `GetInitialSliceNum` answers `AVERSLICENUM_CONSTRAINT` =
     /// `MAX_SLICES_NUM` = 35 for this mode, so the layer opens with
-    /// `iMaxSliceNum = 35` and `WelsCodeOnePicPartition` calls `DynSliceRealloc` when
-    /// `iSliceIdx >= iMaxSliceNum - iActiveThreadsNum`: a frame has to code at least
-    /// 35 slices to reach it, which 112x96 (42 macroblocks) is the smallest geometry
-    /// to do. `frames[0].vcl_nals >= 35` is therefore the realloc's own trigger
-    /// condition rather than a proxy.
+    /// `iMaxSliceNum = 35` and `WelsCodeOnePicPartition` calls `ReallocSliceBuffer`
+    /// when `iSliceIdx >= iMaxSliceNum - iActiveThreadsNum`: a frame has to code at
+    /// least 35 slices to reach it, which 112x96 (42 macroblocks) is the smallest
+    /// geometry to do. `frames[0].vcl_nals >= 35` is therefore the realloc's own
+    /// trigger condition rather than a proxy.
     ///
-    /// `bytes == frame_size` covers the NAL-length re-stamp: `bytes` is summed through
-    /// `sLayerInfo[..].pNalLengthInByte`, which `FrameBsRealloc` invalidates and
-    /// re-stamps, while `iFrameSizeInBytes` is accumulated as the slices are written.
+    /// `bytes == frame_size` verifies the stamped `sLayerInfo[..].pNalLengthInByte`
+    /// pointers agree with `iFrameSizeInBytes` (accumulated as the slices are
+    /// written).
     ///
     #[test]
     fn encode_loop_runs_over_size_limited_dynamic_slices_under_the_aliasing_checker() {
@@ -3939,14 +3922,14 @@ mod tests {
         assert!(
             slices[0] >= 35,
             "the IDR coded {} slices, under the 35 that make WelsCodeOnePicPartition \
-             call DynSliceRealloc -> ReallocSliceBuffer -> ExtendLayerBuffer: the \
+             call ReallocSliceBuffer -> ExtendLayerBuffer: the \
              realloc path this probe exists for did not run",
             slices[0]
         );
 
         // The NAL-length cursors and the frame size are two independent
-        // accountings of the same bytes; FrameBsRealloc moves the array the first
-        // one reads through and re-stamps it.
+        // accountings of the same bytes; `stamp_layer_pointers` derives the
+        // cursors after encoding finishes.
         for (i, f) in frames.iter().enumerate() {
             assert_eq!(
                 f.bytes as i32, f.frame_size,
@@ -3998,5 +3981,36 @@ mod tests {
         assert!(res.is_err());
         assert!(slot.capacity() >= 1024);
         assert_eq!(slice_b.sSeaScratch.capacity(), 0);
+    }
+
+    #[test]
+    fn ensure_slice_bs_headroom_accounts_for_cabac_pending_renorm_bits() {
+        use super::{SLICE_END_HEADROOM, SSlice, ensure_slice_bs_headroom};
+        use crate::encoder::set_mb_syn_cabac::{WelsCabacEncodeFlush, WelsCabacEncodeInit};
+
+        let mut slice = SSlice::new();
+        let mut buf = vec![0u8; 8208];
+        buf[..4].copy_from_slice(&[0xC0, 0xC1, 0xC2, 0xC3]);
+        WelsCabacEncodeInit(&mut slice.sCabacCtx, 0, buf.len());
+        slice.sCabacCtx.out.buf_cur = 16;
+        slice.sCabacCtx.m_iLowBitCnt = 63;
+        slice.sCabacCtx.m_iRenormCnt = 81_920; // 10 KiB deferred MPS bits
+
+        assert_eq!(
+            ensure_slice_bs_headroom(&mut slice, &mut buf, None, true, SLICE_END_HEADROOM),
+            Ok(())
+        );
+        assert!(buf.len() >= 16 + (63 + 81_920) / 8 + 8 + SLICE_END_HEADROOM);
+        assert_eq!(slice.sCabacCtx.out.buf_end, buf.len());
+        assert_eq!(&buf[..4], &[0xC0, 0xC1, 0xC2, 0xC3]);
+
+        WelsCabacEncodeFlush(&mut buf, &mut slice.sCabacCtx);
+        assert!(!slice.sCabacCtx.is_overflow() && slice.sCabacCtx.out.buf_cur > 10_000);
+
+        slice.sCabacCtx.m_iRenormCnt = i32::MAX;
+        assert_eq!(
+            ensure_slice_bs_headroom(&mut slice, &mut buf, None, true, SLICE_END_HEADROOM),
+            Err(())
+        );
     }
 }

@@ -43,6 +43,55 @@
 /// Size in bytes of the Annex B 4-byte start code prefix (`0x00 0x00 0x00 0x01`).
 pub const NAL_HEADER_SIZE: usize = 4;
 
+/// Maximum byte length of a raw RBSP scratch buffer (`pOut.sBsBuffer` or
+/// `pThreadBsBuffer[k]`). Both `BsWriter::bits_pos` (`(pos << 3) + 32 - left_bits`)
+/// and `GetBsPosCabac` (`diff * 8 + (m_iLowBitCnt - 9)`, with `m_iLowBitCnt <= 63`)
+/// compute bit positions in `i32`, which would wrap at `1 << 28` bytes (256 MiB).
+pub const MAX_RBSP_BS_SIZE: usize = ((i32::MAX as usize >> 3) - 8) & !3;
+
+/// Maximum byte length of an encapsulated Annex B output buffer (`pFrameBs` or
+/// `SWelsSliceBs::pBs`), bounded by `i32` length and cursor fields
+/// (`iPosBsBuffer`, `iNalLen`, `iLayerSize`, `iFrameSize`).
+pub const MAX_FRAME_BS_SIZE: usize = i32::MAX as usize;
+
+/// Fallibly ensures `buf` has at least `headroom` bytes available past `pos`,
+/// preserving `buf[..pos]` and returning `Ok(true)` when `buf` was reallocated.
+#[inline]
+pub fn ensure_rbsp_headroom(buf: &mut Vec<u8>, pos: usize, headroom: usize) -> Result<bool, ()> {
+    let min_len = pos.checked_add(headroom).ok_or(())?;
+    if min_len <= buf.len() {
+        return Ok(false);
+    }
+    let used_len = pos.min(buf.len());
+    crate::try_grow_zeroed(buf, used_len, min_len, MAX_RBSP_BS_SIZE)
+}
+
+/// Minimum destination buffer size required by [`WelsEncodeNal`] for `raw`
+/// (Annex B start code + header + optional 3-byte SVC extension + payload + 1,
+/// scaled by 1.5x for worst-case emulation-prevention escaping).
+///
+/// Returns `None` if `raw.iStartPos` or `raw.iPayloadSize` is negative, or if the
+/// length computation overflows `usize`.
+#[inline]
+pub fn encoded_nal_min_buf_len(raw: &SWelsNalRaw) -> Option<usize> {
+    if raw.iStartPos < 0 || raw.iPayloadSize < 0 {
+        return None;
+    }
+    let nal_type = raw.sNalExt.sNalUnitHeader.eNalUnitType;
+    let ext_len = if nal_type == EWelsNalUnitType::NAL_UNIT_PREFIX
+        || nal_type == EWelsNalUnitType::NAL_UNIT_CODED_SLICE_EXT
+    {
+        3
+    } else {
+        0
+    };
+    let assumed = NAL_HEADER_SIZE
+        .checked_add(ext_len)?
+        .checked_add(raw.iPayloadSize as usize)?
+        .checked_add(1)?;
+    assumed.checked_add(assumed >> 1)
+}
+
 /// Return codes matching OpenH264 encoder error specifications.
 pub use crate::encoder::error_code::{
     ENC_RETURN_INVALIDINPUT, ENC_RETURN_MEMALLOCERR, ENC_RETURN_SUCCESS, ENC_RETURN_UNEXPECTED,
@@ -55,10 +104,6 @@ pub use crate::encoder::error_code::{
 
 pub use crate::common::wels_common_defs::{EWelsNalRefIdc, EWelsNalUnitType, SNalUnitHeaderExt};
 pub use crate::safe::bits::BsWriter;
-
-// `sNalLen`'s elements are `AtomicI32` so that the C-ABI pointer `nal_len_ptr`
-// hands the application stays valid while the encoder keeps writing lengths.
-use std::sync::atomic::{AtomicI32, Ordering};
 
 /// Raw payload descriptor for a NAL unit before encapsulation.
 ///
@@ -92,7 +137,7 @@ pub struct SWelsEncoderOutput {
     pub sBsBuffer: Vec<u8>,
     pub sBsWrite: BsWriter,
     pub sNalList: Vec<SWelsNalRaw>,
-    pub sNalLen: Vec<AtomicI32>,
+    pub sNalLen: Vec<i32>,
     pub iNalIndex: i32,
     pub iLayerBsIndex: i32,
     /// Where the current layer's NAL lengths start in [`sNalLen`](Self::sNalLen),
@@ -100,8 +145,8 @@ pub struct SWelsEncoderOutput {
     ///
     /// The ABI struct the application walks carries a `*mut i32` per layer, each the
     /// previous layer's pointer advanced by that layer's NAL count, and all of them point
-    /// into this struct's own `sNalLen`. This index is the authoritative state; the
-    /// pointer is derived from it by [`nal_len_ptr`](Self::nal_len_ptr).
+    /// into this struct's own `sNalLen`. This index is the authoritative state during
+    /// encoding; the ABI pointers are stamped from `iNalCount` once encoding succeeds.
     pub iNalLenBase: usize,
 }
 
@@ -127,40 +172,19 @@ impl SWelsEncoderOutput {
             sBsBuffer,
             sBsWrite: BsWriter::new(),
             sNalList: vec![SWelsNalRaw::default(); kiCountNals],
-            sNalLen: (0..kiCountNals).map(|_| AtomicI32::new(0)).collect(),
+            sNalLen: vec![0; kiCountNals],
             iNalIndex: 0,
             iLayerBsIndex: 0,
             iNalLenBase: 0,
         }))
     }
 
-    /// The current layer's NAL-length slot as the C-ABI pointer the application
-    /// walks — `sNalLen`'s tail from [`iNalLenBase`](Self::iNalLenBase).
-    ///
-    /// A base equal to the array's length yields the one-past-the-end address,
-    /// which the application never dereferences (its `iNalCount` is zero there).
+    /// Stores the NAL length at `kiIdx` within the current layer — the safe form of
+    /// `*pNalLengthInByte.add(kiIdx) = kiLen`.
     #[inline]
-    pub fn nal_len_ptr(&self) -> *mut i32 {
-        let kiBase = self.iNalLenBase.min(self.sNalLen.len());
-        self.sNalLen[kiBase..].as_ptr().cast::<i32>().cast_mut()
-    }
-
-    /// The NAL length at `kiIdx` within the current layer — the safe form of
-    /// `*pNalLengthInByte.add(kiIdx)`.
-    #[inline]
-    pub fn nal_len_at(&self, kiIdx: usize) -> i32 {
-        self.sNalLen[self.iNalLenBase + kiIdx].load(Ordering::Relaxed)
-    }
-
-    /// [`nal_len_at`](Self::nal_len_at)'s write half.
-    ///
-    /// `Relaxed` suffices: these slots are published to the application by
-    /// `EncodeFrame`'s own return, which is the synchronisation edge, and no worker
-    /// reads another worker's slot.
-    #[inline]
-    pub fn set_nal_len_at(&self, kiIdx: usize, kiLen: i32) {
+    pub fn set_nal_len_at(&mut self, kiIdx: usize, kiLen: i32) {
         let kiBase = self.iNalLenBase;
-        self.sNalLen[kiBase + kiIdx].store(kiLen, Ordering::Relaxed);
+        self.sNalLen[kiBase + kiIdx] = kiLen;
     }
 
     /// Advance to the next layer's slot — the safe form of the ABI chain's
@@ -174,14 +198,11 @@ impl SWelsEncoderOutput {
 /// Thread-local bitstream state allocated per slice.
 ///
 /// `pBs` is `Some` when the slice writes independently and `None` when it shares the
-/// frame's buffer; `slice_writer`/`slice_bs_buffer` read only that bit. `uiSize` is
-/// the thread buffer's length.
+/// frame's buffer; `slice_writer`/`slice_bs_buffer` read only that bit.
 #[derive(Debug)]
 pub struct SWelsSliceBs {
     pub pBs: Option<Vec<u8>>,
-    pub uiBsSize: u32,
     pub uiBsPos: u32,
-    pub uiSize: u32,
     pub sBsWrite: BsWriter,
     pub sNalList: [SWelsNalRaw; 2],
     pub iNalLen: [i32; 2],
@@ -192,9 +213,7 @@ impl Default for SWelsSliceBs {
     fn default() -> Self {
         Self {
             pBs: None,
-            uiBsSize: 0,
             uiBsPos: 0,
-            uiSize: 0,
             sBsWrite: BsWriter::new(),
             sNalList: [SWelsNalRaw::default(), SWelsNalRaw::default()],
             iNalLen: [0, 0],
@@ -316,11 +335,7 @@ pub fn WelsEncodeNal(
         return ENC_RETURN_UNEXPECTED;
     };
 
-    let iAssumedNeededLength = NAL_HEADER_SIZE + (if kbNALExt { 3 } else { 0 }) + payload_size + 1;
-
-    // Every `00 00 00` costs one `0x03`, so the escaped length cannot exceed
-    // `iAssumedNeededLength + iAssumedNeededLength / 3`; `>> 1` bounds it without a division.
-    let min_required = iAssumedNeededLength.saturating_add(iAssumedNeededLength >> 1);
+    let min_required = encoded_nal_min_buf_len(raw).unwrap_or(usize::MAX);
     if dst_len < min_required {
         return ENC_RETURN_MEMALLOCERR;
     }
@@ -533,7 +548,6 @@ mod tests {
     fn test_wels_load_and_unload_nal_slice() {
         let mut bs_buf = vec![0u8; 1024];
         let mut slice_bs = SWelsSliceBs::default();
-        slice_bs.uiSize = 1024;
         slice_bs.sBsWrite = BsWriter::new();
 
         WelsLoadNalForSlice(
@@ -600,5 +614,33 @@ mod tests {
 
         let ret = WelsWriteSVCPrefixNal(&mut buf, &mut writer, 1, false);
         assert_eq!(ret, ENC_RETURN_VLCOVERFLOWFOUND);
+    }
+
+    #[test]
+    fn test_encoded_nal_min_buf_len_and_rbsp_cap() {
+        let mut raw = SWelsNalRaw {
+            iPayloadSize: 10,
+            ..Default::default()
+        };
+        for (ty, expected) in [
+            (EWelsNalUnitType::NAL_UNIT_CODED_SLICE, Some(22)), // 15 * 1.5
+            (EWelsNalUnitType::NAL_UNIT_CODED_SLICE_EXT, Some(27)), // 18 * 1.5
+            (EWelsNalUnitType::NAL_UNIT_PREFIX, Some(27)),
+        ] {
+            raw.sNalExt.sNalUnitHeader.eNalUnitType = ty;
+            assert_eq!(encoded_nal_min_buf_len(&raw), expected);
+        }
+        raw.iStartPos = -1;
+        assert_eq!(encoded_nal_min_buf_len(&raw), None);
+        raw.iStartPos = 0;
+        raw.iPayloadSize = -1;
+        assert_eq!(encoded_nal_min_buf_len(&raw), None);
+
+        assert_eq!(MAX_RBSP_BS_SIZE & 3, 0);
+        assert!(MAX_RBSP_BS_SIZE * 8 + 54 <= i32::MAX as usize);
+        let mut buf = vec![0u8; 8];
+        assert_eq!(ensure_rbsp_headroom(&mut buf, usize::MAX - 4, 16), Err(()));
+        assert_eq!(ensure_rbsp_headroom(&mut buf, 4, MAX_RBSP_BS_SIZE), Err(()));
+        assert_eq!(buf.len(), 8);
     }
 }

@@ -73,10 +73,11 @@ use crate::encoder::au_set::{
     WelsCheckRefFrameLimitationNumRefFirst,
 };
 use crate::encoder::encoder_context::{
-    MAX_DQ_LAYER_NUM, MAX_PPS_COUNT, PARA_SET_TYPE, SParaSetOffsetVariable,
+    InitBitStream, MAX_DQ_LAYER_NUM, MAX_PPS_COUNT, PARA_SET_TYPE, SParaSetOffsetVariable,
 };
 use crate::encoder::encoder_ext::{
-    GetMultipleThreadIdc, WelsInitEncoderExt, WelsUninitEncoderExt, sync_layer_deblocking_params,
+    GetMultipleThreadIdc, PARASET_HEADROOM, WelsInitEncoderExt, WelsUninitEncoderExt,
+    sync_layer_deblocking_params,
 };
 use crate::encoder::param_svc::{GetLogFactor, SExistingParasetList};
 use crate::encoder::svc_motion_estimate::CheckInRangeCloseOpen;
@@ -142,6 +143,20 @@ pub use crate::encoder::error_code::{
     ENC_RETURN_MEMOVERFLOWFOUND, ENC_RETURN_SUCCESS, ENC_RETURN_UNEXPECTED,
     ENC_RETURN_UNSUPPORTED_PARA, ENC_RETURN_VLCOVERFLOWFOUND,
 };
+
+const ENC_RETURN_MEM_MASK: i32 =
+    ENC_RETURN_MEMALLOCERR | ENC_RETURN_MEMOVERFLOWFOUND | ENC_RETURN_VLCOVERFLOWFOUND;
+
+/// Maps an internal `ENC_RETURN_*` status (possibly OR-ed bitflags) to `CM_RETURN`.
+fn enc_return_to_cm(rc: i32) -> i32 {
+    match rc {
+        ENC_RETURN_SUCCESS => cmResultSuccess,
+        r if r & ENC_RETURN_MEM_MASK != 0 => cmMallocMemeError,
+        r if r & ENC_RETURN_INVALIDINPUT != 0 => cmUnsupportedData,
+        r if r & ENC_RETURN_UNSUPPORTED_PARA != 0 => cmInitParaError,
+        _ => cmUnknownReason,
+    }
+}
 
 // Log levels matching WELS_LOG_LEVEL
 // The six levels are `codec_app_def.h:323`'s.
@@ -248,12 +263,23 @@ pub use crate::encoder::param_svc::SSpatialLayerInternal;
 
 /// `WelsWriteOneSPS` — encoder_ext.cpp:2831.
 pub fn WelsWriteOneSPS(pCtx: &mut sWelsEncCtx, kiSpsIdx: i32, iNalSize: &mut i32) -> i32 {
+    {
+        let pOut = pCtx.out_mut();
+        let pos = pOut.sBsWrite.pos();
+        if ensure_rbsp_headroom(&mut pOut.sBsBuffer, pos, PARASET_HEADROOM).is_err() {
+            return ENC_RETURN_MEMALLOCERR;
+        }
+    }
     let iNal = pCtx.out().iNalIndex;
-    WelsLoadNal(
-        pCtx.out_mut(),
-        EWelsNalUnitType::NAL_UNIT_SPS as i32,
-        NRI_PRI_HIGHEST as i32,
-    );
+    if pCtx
+        .load_nal(
+            EWelsNalUnitType::NAL_UNIT_SPS as i32,
+            NRI_PRI_HIGHEST as i32,
+        )
+        .is_err()
+    {
+        return ENC_RETURN_MEMALLOCERR;
+    }
 
     let sSps = pCtx.sps_array()[kiSpsIdx as usize];
     {
@@ -265,27 +291,13 @@ pub fn WelsWriteOneSPS(pCtx: &mut sWelsEncCtx, kiSpsIdx: i32, iNalSize: &mut i32
             &mut pOut.sBsWrite,
             pSpsIdOffsetList,
         );
+        if pOut.sBsWrite.is_overflow() {
+            return ENC_RETURN_VLCOVERFLOWFOUND;
+        }
     }
     WelsUnloadNal(pCtx.out_mut());
 
-    let sWelsEncCtx {
-        pOut,
-        pFrameBs,
-        iPosBsBuffer,
-        ..
-    } = &mut *pCtx;
-    let Some(kpOut) = pOut.as_deref() else {
-        return ENC_RETURN_UNEXPECTED;
-    };
-    let kiPos = *iPosBsBuffer as usize;
-    let pDstTail = (kiPos <= pFrameBs.len()).then(|| &mut pFrameBs[kiPos..]);
-    let iReturn = WelsEncodeNal(
-        &kpOut.sNalList[iNal as usize],
-        &kpOut.sBsBuffer[..],
-        None,
-        pDstTail,
-        &mut *iNalSize,
-    );
+    let iReturn = pCtx.encode_nal_to_frame_bs(iNal as usize, None, iNalSize);
     if iReturn != ENC_RETURN_SUCCESS {
         return iReturn;
     }
@@ -296,13 +308,24 @@ pub fn WelsWriteOneSPS(pCtx: &mut sWelsEncCtx, kiSpsIdx: i32, iNalSize: &mut i32
 
 /// `WelsWriteOnePPS` — encoder_ext.cpp:2849.
 pub fn WelsWriteOnePPS(pCtx: &mut sWelsEncCtx, kiPpsIdx: i32, iNalSize: &mut i32) -> i32 {
+    {
+        let pOut = pCtx.out_mut();
+        let pos = pOut.sBsWrite.pos();
+        if ensure_rbsp_headroom(&mut pOut.sBsBuffer, pos, 256).is_err() {
+            return ENC_RETURN_MEMALLOCERR;
+        }
+    }
     let iNal = pCtx.out().iNalIndex;
     /* generate picture parameter set */
-    WelsLoadNal(
-        pCtx.out_mut(),
-        EWelsNalUnitType::NAL_UNIT_PPS as i32,
-        NRI_PRI_HIGHEST as i32,
-    );
+    if pCtx
+        .load_nal(
+            EWelsNalUnitType::NAL_UNIT_PPS as i32,
+            NRI_PRI_HIGHEST as i32,
+        )
+        .is_err()
+    {
+        return ENC_RETURN_MEMALLOCERR;
+    }
 
     let sPps = pCtx.pps_array()[kiPpsIdx as usize];
     {
@@ -313,27 +336,13 @@ pub fn WelsWriteOnePPS(pCtx: &mut sWelsEncCtx, kiPpsIdx: i32, iNalSize: &mut i32
             &mut pOut.sBsWrite,
             pStrategy,
         );
+        if pOut.sBsWrite.is_overflow() {
+            return ENC_RETURN_VLCOVERFLOWFOUND;
+        }
     }
     WelsUnloadNal(pCtx.out_mut());
 
-    let sWelsEncCtx {
-        pOut,
-        pFrameBs,
-        iPosBsBuffer,
-        ..
-    } = &mut *pCtx;
-    let Some(kpOut) = pOut.as_deref() else {
-        return ENC_RETURN_UNEXPECTED;
-    };
-    let kiPos = *iPosBsBuffer as usize;
-    let pDstTail = (kiPos <= pFrameBs.len()).then(|| &mut pFrameBs[kiPos..]);
-    let iReturn = WelsEncodeNal(
-        &kpOut.sNalList[iNal as usize],
-        &kpOut.sBsBuffer[..],
-        None,
-        pDstTail,
-        &mut *iNalSize,
-    );
+    let iReturn = pCtx.encode_nal_to_frame_bs(iNal as usize, None, iNalSize);
     if iReturn != ENC_RETURN_SUCCESS {
         return iReturn;
     }
@@ -373,9 +382,14 @@ pub fn WelsWriteParameterSets(
         /* generate sequence parameters set */
         iId = ParasetStrategy(pCtx).GetSpsIdx(iIdx);
 
-        WelsWriteOneSPS(pCtx, iId, &mut iNalLength);
+        iReturn = WelsWriteOneSPS(pCtx, iId, &mut iNalLength);
+        if iReturn != ENC_RETURN_SUCCESS {
+            return iReturn;
+        }
 
-        pCtx.out().set_nal_len_at(iCountNal as usize, iNalLength);
+        if pCtx.set_nal_len(iCountNal as usize, iNalLength).is_err() {
+            return ENC_RETURN_MEMALLOCERR;
+        }
         iSize += iNalLength;
 
         iIdx += 1;
@@ -393,11 +407,22 @@ pub fn WelsWriteParameterSets(
         iId = iIdx;
 
         /* generate Subset SPS */
-        WelsLoadNal(
-            pCtx.out_mut(),
-            EWelsNalUnitType::NAL_UNIT_SUBSET_SPS as i32,
-            NRI_PRI_HIGHEST as i32,
-        );
+        {
+            let pOut = pCtx.out_mut();
+            let pos = pOut.sBsWrite.pos();
+            if ensure_rbsp_headroom(&mut pOut.sBsBuffer, pos, PARASET_HEADROOM).is_err() {
+                return ENC_RETURN_MEMALLOCERR;
+            }
+        }
+        if pCtx
+            .load_nal(
+                EWelsNalUnitType::NAL_UNIT_SUBSET_SPS as i32,
+                NRI_PRI_HIGHEST as i32,
+            )
+            .is_err()
+        {
+            return ENC_RETURN_MEMALLOCERR;
+        }
 
         let sSubsetSps = pCtx.subset_array()[iId as usize];
         {
@@ -409,31 +434,19 @@ pub fn WelsWriteParameterSets(
                 &mut pOut.sBsWrite,
                 pSpsIdOffsetList,
             );
+            if pOut.sBsWrite.is_overflow() {
+                return ENC_RETURN_VLCOVERFLOWFOUND;
+            }
         }
         WelsUnloadNal(pCtx.out_mut());
 
-        let sWelsEncCtx {
-            pOut,
-            pFrameBs,
-            iPosBsBuffer,
-            ..
-        } = &mut *pCtx;
-        let Some(kpOut) = pOut.as_deref() else {
-            return ENC_RETURN_UNEXPECTED;
-        };
-        let kiPos = *iPosBsBuffer as usize;
-        let pDstTail = (kiPos <= pFrameBs.len()).then(|| &mut pFrameBs[kiPos..]);
-        iReturn = WelsEncodeNal(
-            &kpOut.sNalList[iNal as usize],
-            &kpOut.sBsBuffer[..],
-            None,
-            pDstTail,
-            &mut iNalLength,
-        );
+        iReturn = pCtx.encode_nal_to_frame_bs(iNal as usize, None, &mut iNalLength);
         if iReturn != ENC_RETURN_SUCCESS {
             return iReturn;
         }
-        pCtx.out().set_nal_len_at(iCountNal as usize, iNalLength);
+        if pCtx.set_nal_len(iCountNal as usize, iNalLength).is_err() {
+            return ENC_RETURN_MEMALLOCERR;
+        }
 
         pCtx.iPosBsBuffer += iNalLength;
         iSize += iNalLength;
@@ -452,9 +465,14 @@ pub fn WelsWriteParameterSets(
         let iPpsId = pCtx.pps_array()[iIdx as usize].iPpsId;
         ParasetStrategy(pCtx).Update(iPpsId, PARA_SET_TYPE_PPS as i32);
 
-        WelsWriteOnePPS(pCtx, iIdx, &mut iNalLength);
+        iReturn = WelsWriteOnePPS(pCtx, iIdx, &mut iNalLength);
+        if iReturn != ENC_RETURN_SUCCESS {
+            return iReturn;
+        }
 
-        pCtx.out().set_nal_len_at(iCountNal as usize, iNalLength);
+        if pCtx.set_nal_len(iCountNal as usize, iNalLength).is_err() {
+            return ENC_RETURN_MEMALLOCERR;
+        }
         iSize += iNalLength;
 
         iIdx += 1;
@@ -467,21 +485,12 @@ pub fn WelsWriteParameterSets(
     ENC_RETURN_SUCCESS
 }
 
+/// Leaves layer pointers null; [`CWelsH264SVCEncoder::EncodeParameterSetsPrezeroed`] stamps them.
 pub fn WelsEncoderEncodeParameterSetsRust(
     pCtx: &mut sWelsEncCtx,
     pBsInfo: &mut SFrameBSInfo,
 ) -> i32 {
-    let pLayerBsInfo = &mut pBsInfo.sLayerInfo[0];
-    pLayerBsInfo.pBsBuf = pCtx.frame_bs();
-    {
-        // The frame's first layer starts at entry 0 of `pOut.sNalLen`;
-        // the ABI pointer is that position, resliced.
-        let pOut = pCtx.out_mut();
-        pOut.iNalLenBase = 0;
-        pLayerBsInfo.pNalLengthInByte = pOut.nal_len_ptr();
-    }
-    pCtx.out_mut().sBsWrite = BsWriter::new();
-    pCtx.iPosBsBuffer = 0;
+    InitBitStream(pCtx);
 
     let mut iCountNal = 0;
     let mut iTotalLength = 0;
@@ -489,6 +498,8 @@ pub fn WelsEncoderEncodeParameterSetsRust(
     if ret != ENC_RETURN_SUCCESS {
         return ret;
     }
+
+    let pLayerBsInfo = &mut pBsInfo.sLayerInfo[0];
 
     pLayerBsInfo.uiSpatialId = 0;
     pLayerBsInfo.uiTemporalId = 0;
@@ -1794,10 +1805,14 @@ impl CWelsH264SVCEncoder {
         if kiEncoderReturn != cmResultSuccess {
             return kiEncoderReturn;
         }
+        if let Some(ctx) = self.m_pEncContext.as_deref() {
+            stamp_layer_pointers(ctx, pBsInfo);
+        }
         self.record_bs_info(pBsInfo);
         kiEncoderReturn
     }
 
+    /// Leaves layer pointers null; [`Self::EncodeFramePrezeroed`] stamps them.
     pub fn EncodeFrameInternal(
         &mut self,
         pSrcPic: &SourcePicture<'_>,
@@ -1815,19 +1830,17 @@ impl CWelsH264SVCEncoder {
         let kiEncoderReturn = WelsEncoderEncodeExt(pCtx, pBsInfo, pSrcPic);
         let kiCurrentFrameMs = (WelsTime() - kiBeforeFrameUs) / 1000;
 
-        if (kiEncoderReturn
-            & (ENC_RETURN_MEMALLOCERR | ENC_RETURN_MEMOVERFLOWFOUND | ENC_RETURN_VLCOVERFLOWFOUND))
-            != 0
-        {
-            *pBsInfo = SFrameBSInfo::default();
-            WelsUninitEncoderExt(self.m_pEncContext.take());
-            return cmMallocMemeError;
-        } else if kiEncoderReturn == ENC_RETURN_INVALIDINPUT {
-            *pBsInfo = SFrameBSInfo::default();
-            return cmUnsupportedData;
-        } else if kiEncoderReturn != ENC_RETURN_SUCCESS && kiEncoderReturn == ENC_RETURN_CORRECTED {
-            *pBsInfo = SFrameBSInfo::default();
-            return cmUnknownReason;
+        match enc_return_to_cm(kiEncoderReturn) {
+            cmResultSuccess => {}
+            cmMallocMemeError => {
+                *pBsInfo = SFrameBSInfo::default();
+                WelsUninitEncoderExt(self.m_pEncContext.take());
+                return cmMallocMemeError;
+            }
+            err => {
+                *pBsInfo = SFrameBSInfo::default();
+                return err;
+            }
         }
 
         self.UpdateStatistics(pBsInfo, kiCurrentFrameMs);
@@ -1850,8 +1863,9 @@ impl CWelsH264SVCEncoder {
         let Some(ctx) = self.m_pEncContext.as_deref_mut() else {
             return cmInitParaError;
         };
-        let rc = WelsEncoderEncodeParameterSetsRust(ctx, pBsInfo);
+        let rc = enc_return_to_cm(WelsEncoderEncodeParameterSetsRust(ctx, pBsInfo));
         if rc == cmResultSuccess {
+            stamp_layer_pointers(ctx, pBsInfo);
             self.record_bs_info(pBsInfo);
         }
         rc
@@ -2029,7 +2043,7 @@ uiResolutionChangeTimes={}, uIDRReqNum={}, uIDRSentNum={}, uLTRSentNum=NA, iTota
             // Each layer's `pNalLengthInByte` is the previous one's advanced by that
             // layer's `iNalCount`, so the running sum below is that pointer chain and
             // visits the layers in the order it was built.
-            let kpNalLen: &[std::sync::atomic::AtomicI32] = match self.m_pEncContext.as_deref() {
+            let kpNalLen: &[i32] = match self.m_pEncContext.as_deref() {
                 Some(ctx) => match ctx.pOut.as_deref() {
                     Some(pOut) => &pOut.sNalLen,
                     None => &[],
@@ -2045,10 +2059,7 @@ uiResolutionChangeTimes={}, uIDRReqNum={}, uIDRSentNum={}, uLTRSentNum=NA, iTota
                 {
                     eFrameType = pBsInfo.eFrameType;
                     if kiBase + kiCount <= kpNalLen.len() {
-                        kiCurrentFrameSize += kpNalLen[kiBase..][..kiCount]
-                            .iter()
-                            .map(|a| a.load(std::sync::atomic::Ordering::Relaxed))
-                            .sum::<i32>();
+                        kiCurrentFrameSize += kpNalLen[kiBase..][..kiCount].iter().sum::<i32>();
                     }
                 }
                 kiBase += kiCount;
@@ -2164,13 +2175,40 @@ impl Drop for CWelsH264SVCEncoder {
     }
 }
 
+/// Points each reported layer at its bytes and NAL lengths. Layers are packed
+/// back to back in `pFrameBs` and `sNalLen`, so both follow from the counts.
+/// Must run after the last write that can reallocate either buffer.
+fn stamp_layer_pointers(ctx: &sWelsEncCtx, bs: &mut SFrameBSInfo) {
+    let n = (bs.iLayerNum.max(0) as usize).min(bs.sLayerInfo.len());
+    if n == 0 {
+        return;
+    }
+    let Some(out) = ctx.out_opt() else {
+        return;
+    };
+    let lens = &out.sNalLen;
+    let bs_root = ctx.frame_bs();
+    let (mut byte, mut nal) = (0usize, 0usize);
+    for lay in &mut bs.sLayerInfo[..n] {
+        let end = nal + lay.iNalCount.max(0) as usize;
+        lay.pBsBuf = bs_root.wrapping_add(byte);
+        lay.pNalLengthInByte = lens[nal..].as_ptr().cast_mut();
+        byte += lens[nal..end]
+            .iter()
+            .map(|&l| l.max(0) as usize)
+            .sum::<usize>();
+        nal = end;
+    }
+    debug_assert_eq!(usize::try_from(ctx.iPosBsBuffer), Ok(byte));
+    debug_assert!(byte <= ctx.pFrameBs.len());
+}
+
 use crate::api::version::G_ST_CODEC_VERSION;
 use crate::encoder::encoder_ext::WelsEncoderEncodeExt;
-use crate::encoder::nal_encap::{EWelsNalUnitType, WelsEncodeNal, WelsLoadNal, WelsUnloadNal};
+use crate::encoder::nal_encap::{EWelsNalUnitType, WelsUnloadNal, ensure_rbsp_headroom};
 use crate::encoder::paraset_strategy::{
     ctx_strategy_and_out, ctx_strategy_and_paraset_arrays, ctx_strategy_and_pps,
 };
-use crate::encoder::vlc_encoder::BsWriter;
 
 #[cfg(test)]
 mod tests {
@@ -2295,5 +2333,33 @@ mod tests {
             assert!(!dq.bDeblockingParallelFlag);
         }
         WelsUninitEncoderExt(pCtxSt);
+    }
+
+    #[test]
+    fn stamp_layer_pointers_computes_offsets_and_leaves_uncounted_null() {
+        use crate::encoder::nal_encap::SWelsEncoderOutput;
+
+        let mut ctx = Box::new(sWelsEncCtx::new());
+        ctx.pFrameBs = vec![0u8; 32];
+        ctx.pOut = Some(SWelsEncoderOutput::try_new_boxed(16, 4).unwrap());
+        ctx.out_mut().sNalLen[..3].copy_from_slice(&[5, 7, 11]);
+        ctx.iPosBsBuffer = 23;
+
+        let mut bs = SFrameBSInfo::default();
+        bs.iLayerNum = 2;
+        bs.sLayerInfo[0].iNalCount = 2;
+        bs.sLayerInfo[1].iNalCount = 1;
+        bs.sLayerInfo[2].iNalCount = 1;
+
+        stamp_layer_pointers(&ctx, &mut bs);
+
+        let bs_root = ctx.frame_bs();
+        let len_root = ctx.out().sNalLen.as_ptr().cast_mut();
+        assert_eq!(bs.sLayerInfo[0].pBsBuf, bs_root);
+        assert_eq!(bs.sLayerInfo[0].pNalLengthInByte, len_root);
+        assert_eq!(bs.sLayerInfo[1].pBsBuf, bs_root.wrapping_add(12));
+        assert_eq!(bs.sLayerInfo[1].pNalLengthInByte, len_root.wrapping_add(2));
+        assert!(bs.sLayerInfo[2].pBsBuf.is_null());
+        assert!(bs.sLayerInfo[2].pNalLengthInByte.is_null());
     }
 }

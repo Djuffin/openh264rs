@@ -48,15 +48,16 @@ use crate::encoder::error_code::{
 };
 pub use crate::encoder::md::SMB;
 use crate::encoder::nal_encap::{
-    WelsEncodeNal, WelsLoadNalForSlice, WelsUnloadNalForSlice, WelsWriteSVCPrefixNal,
+    MAX_FRAME_BS_SIZE, MAX_RBSP_BS_SIZE, WelsEncodeNal, WelsLoadNalForSlice, WelsUnloadNalForSlice,
+    WelsWriteSVCPrefixNal, encoded_nal_min_buf_len, ensure_rbsp_headroom,
 };
 use crate::encoder::picture::SlicePicBands;
 pub use crate::encoder::rc::SWelsSvcRc;
 pub use crate::encoder::svc_encode_slice::SDqLayer;
 pub use crate::encoder::svc_encode_slice::SSlice;
 use crate::encoder::svc_encode_slice::{
-    InitOneSliceInThread, MAX_MACROBLOCK_SIZE_IN_BYTE_x2, SetSliceBoundaryInfo, TakenFramePics,
-    WelsCodeOneSlice, current_layer_ref, with_sea_scratch,
+    InitOneSliceInThread, SetSliceBoundaryInfo, TakenFramePics, WelsCodeOneSlice,
+    current_layer_ref, with_sea_scratch,
 };
 use crate::encoder::svc_encode_slice::{LayerIdx, set_current_layer};
 use crate::encoder::svc_encode_slice::{
@@ -446,13 +447,12 @@ pub fn DynamicAdjustSlicePEncCtxAll(pCurDq: &mut SDqLayer, pRunLength: &[i32]) -
 }
 
 /// Allocates and initializes multithreading synchronization resources and thread-local bitstream buffers.
-pub fn RequestMtResource(
-    ctx: &mut sWelsEncCtx,
-    count_bs_len: i32,
-    max_slice_buffer_size: i32,
-    _dynamic_slice: bool,
-) -> i32 {
-    if count_bs_len <= 0 || max_slice_buffer_size <= 0 {
+///
+/// A `slot_size` of `0` leaves `pThreadBsBuffer` slots empty (used when all layers
+/// are `SM_SINGLE_SLICE`) while still creating the worker pool for tasks such as
+/// `UpdateMbMapForked`.
+pub fn RequestMtResource(ctx: &mut sWelsEncCtx, slot_size: usize) -> i32 {
+    if slot_size > MAX_RBSP_BS_SIZE {
         return ENC_RETURN_INVALIDINPUT;
     }
 
@@ -468,20 +468,6 @@ pub fn RequestMtResource(
     // `iMultipleThreadIdc`, already clipped to `[1, MAX_THREADS_NUM]` by
     // `ParamValidationExt`.
     let thread_buffer_num = (thread_num as usize).min(MAX_THREADS_NUM);
-
-    // Each worker codes one slice at a time into its slot and immediately
-    // encapsulates it into `SWelsSliceBs::pBs` (sized to
-    // `iSliceBufferSize[did] <= max_slice_buffer_size`), so a full-frame
-    // `count_bs_len` slot is unnecessary. Keep enough trailing room so the
-    // slice/CAVLC/CABAC `1 + MAX_MACROBLOCK_SIZE_IN_BYTE_x2` guard does not
-    // trip on tiny buffers where `WelsEncodeNal` (`n + n / 2 <= uiBsSize`)
-    // would still succeed (only adds bytes when `max_slice_buffer_size <= 2400`).
-    let max_slice_buffer_size = max_slice_buffer_size as usize;
-    let count_bs_len = count_bs_len as usize;
-    let min_for_headroom = (max_slice_buffer_size * 2) / 3 + 1 + MAX_MACROBLOCK_SIZE_IN_BYTE_x2;
-    let slot_size = max_slice_buffer_size
-        .max(min_for_headroom)
-        .min(count_bs_len);
 
     smt.uiThreadBsBufferNum = thread_buffer_num;
     for i in 0..thread_buffer_num {
@@ -513,13 +499,51 @@ pub fn AppendSliceToFrameBs(
         return 0;
     }
 
+    let mut total_bytes: usize = 0;
+    let mut total_nals: usize = 0;
+    {
+        let pCurDq = current_layer_expect_mut(pCtx);
+        for iSliceIdx in 0..kiSliceCount {
+            if let Some(pSlice) = slice_in_layer_mut(pCurDq, iSliceIdx)
+                && pSlice.sSliceBs.uiBsPos > 0
+            {
+                let Some(sum) = total_bytes.checked_add(pSlice.sSliceBs.uiBsPos as usize) else {
+                    pCtx.iEncoderError |= ENC_RETURN_MEMALLOCERR;
+                    return 0;
+                };
+                let Some(nals) = total_nals.checked_add(pSlice.sSliceBs.iNalIndex.max(0) as usize)
+                else {
+                    pCtx.iEncoderError |= ENC_RETURN_MEMALLOCERR;
+                    return 0;
+                };
+                total_bytes = sum;
+                total_nals = nals;
+            }
+        }
+    }
+    if total_bytes > 0 && pCtx.ensure_frame_bs(total_bytes).is_err() {
+        pCtx.iEncoderError |= ENC_RETURN_MEMALLOCERR;
+        return 0;
+    }
+    if total_nals > 0 {
+        let Some(min_nals) = pCtx
+            .out_opt()
+            .and_then(|o| o.iNalLenBase.checked_add(total_nals))
+        else {
+            pCtx.iEncoderError |= ENC_RETURN_MEMALLOCERR;
+            return 0;
+        };
+        if pCtx.ensure_nal_slots(min_nals).is_err() {
+            pCtx.iEncoderError |= ENC_RETURN_MEMALLOCERR;
+            return 0;
+        }
+    }
+
     let sWelsEncCtx {
         ppDqLayerList,
         iCurDqLayer,
         pFrameBs,
         iPosBsBuffer,
-        iFrameBsSize,
-        iEncoderError,
         pOut,
         ..
     } = &mut *pCtx;
@@ -552,17 +576,10 @@ pub fn AppendSliceToFrameBs(
             if pSliceBs.uiBsPos > 0 {
                 let iCountNal = pSliceBs.iNalIndex;
 
-                if (*iPosBsBuffer as u64) + (pSliceBs.uiBsPos as u64) > (*iFrameBsSize as u64) {
-                    *iEncoderError |= ENC_RETURN_MEMALLOCERR;
-                    return 0;
-                }
-
-                if !pFrameBs.is_empty() {
-                    if let Some(src) = pSliceBs.pBs.as_ref() {
-                        let kiPos = *iPosBsBuffer as usize;
-                        let kiLen = pSliceBs.uiBsPos as usize;
-                        pFrameBs[kiPos..kiPos + kiLen].copy_from_slice(&src[..kiLen]);
-                    }
+                if let Some(src) = pSliceBs.pBs.as_ref() {
+                    let kiPos = *iPosBsBuffer as usize;
+                    let kiLen = pSliceBs.uiBsPos as usize;
+                    pFrameBs[kiPos..kiPos + kiLen].copy_from_slice(&src[..kiLen]);
                 }
 
                 *iPosBsBuffer += pSliceBs.uiBsPos as i32;
@@ -574,10 +591,7 @@ pub fn AppendSliceToFrameBs(
                 let mut iNalIdx = 0i32;
                 while iNalIdx < iCountNal {
                     let kiSlot = *iNalLenBase + (iNalIdxBase + iNalIdx).max(0) as usize;
-                    if kiSlot < sNalLen.len() {
-                        sNalLen[kiSlot]
-                            .store(pSliceBs.iNalLen[iNalIdx as usize], Ordering::Relaxed);
-                    }
+                    sNalLen[kiSlot] = pSliceBs.iNalLen[iNalIdx as usize];
                     iNalIdx += 1;
                 }
                 pLbi.iNalCount += iCountNal;
@@ -589,6 +603,11 @@ pub fn AppendSliceToFrameBs(
 
     iLayerSize
 }
+
+/// Minimum size for the first lazy allocation of `SWelsSliceBs::pBs` in
+/// `WriteSliceBs`. Leaves unused slice slots at 0 bytes while avoiding tiny
+/// 1.5x steps on black-frame fade-ins and minor MTU-slice size jitter.
+const MIN_SLICE_BS_ALLOC: usize = 4 * 1024;
 
 /// Encapsulates Raw Byte Sequence Payload (RBSP) data into Annex B NAL units for a slice.
 ///
@@ -609,7 +628,6 @@ pub fn WriteSliceBs(
     let kiNalCnt = pSliceBs.iNalIndex;
     let mut iNalIdx = 0i32;
     let mut iReturn = ENC_RETURN_SUCCESS;
-    let iTotalLeftLength = (pSliceBs.uiBsSize - pSliceBs.uiBsPos) as i32;
     let kpNalHdrExt = &current_layer_expect(pCtx).sLayerInfo.sNalHeaderExt;
     // The write cursor is the slice's own buffer, absent when the slice shares
     // the frame's; `WelsEncodeNal` takes the `INVALIDINPUT` arm for `None`.
@@ -621,19 +639,44 @@ pub fn WriteSliceBs(
     }
 
     *iSliceSize = 0;
+    // Reserve the combined `1.5x` worst-case size for all NALs upfront (at
+    // most 2: optional prefix + slice) so a prefix NAL does not trigger a
+    // throwaway 16-byte allocation before the slice NAL.
+    if kiNalCnt > 0
+        && let Some(buf) = pSliceBs.pBs.as_mut()
+    {
+        let mut total_min = 0usize;
+        for entry in &pSliceBs.sNalList[..kiNalCnt as usize] {
+            if entry.iStartPos < 0 || entry.iPayloadSize < 0 {
+                break;
+            }
+            let Some(min_req) = encoded_nal_min_buf_len(entry) else {
+                return ENC_RETURN_MEMALLOCERR;
+            };
+            let Some(sum) = total_min.checked_add(min_req) else {
+                return ENC_RETURN_MEMALLOCERR;
+            };
+            total_min = sum;
+        }
+        if total_min > 0 {
+            let target = if buf.is_empty() {
+                total_min.max(MIN_SLICE_BS_ALLOC)
+            } else {
+                total_min
+            };
+            if crate::try_grow_zeroed(buf, 0, target, MAX_FRAME_BS_SIZE).is_err() {
+                return ENC_RETURN_MEMALLOCERR;
+            }
+        }
+    }
+
     while iNalIdx < kiNalCnt {
         let mut iNalSize = 0i32;
-        // The slice's own buffer is re-sliced from the running offset each
-        // iteration; the bound `iTotalLeftLength - *iSliceSize` agrees with it by
-        // construction, because `uiBsSize` is that buffer's length.
         let kNalEntry = pSliceBs.sNalList[iNalIdx as usize];
-        let kiLeft = (iTotalLeftLength - *iSliceSize).max(0) as usize;
-        let pDstTail = if let Some(buf) = pSliceBs.pBs.as_mut() {
-            let kiEnd = (iDstPos + kiLeft).min(buf.len());
-            Some(&mut buf[iDstPos.min(kiEnd)..kiEnd])
-        } else {
-            None
-        };
+        let pDstTail = pSliceBs.pBs.as_mut().map(|buf| {
+            let start = iDstPos.min(buf.len());
+            &mut buf[start..]
+        });
         iReturn = WelsEncodeNal(
             &kNalEntry,
             pSliceBsBuf,
@@ -797,7 +840,7 @@ pub fn AdjustEnhanceLayer(pCtx: &mut sWelsEncCtx, iCurDid: i32) -> i32 {
 /// picture bands `bands` for the whole scope.
 struct FixedSliceJob<'a, 'mb> {
     pCtx: &'a sWelsEncCtx,
-    pBsBuf: &'a mut [u8],
+    pBsBuf: &'a mut Vec<u8>,
     pSeaScratch: &'a mut SeaScratch,
     pSlices: &'a mut [SSlice],
     /// Paired 1:1 with `pSlices`; each entry is populated before the fork.
@@ -819,7 +862,7 @@ struct FixedSliceJob<'a, 'mb> {
 /// (`None` for empty partitions), and disjoint MB-row picture bands `bands`.
 struct SizeLimitedJob<'a> {
     pCtx: &'a sWelsEncCtx,
-    pBsBuf: &'a mut [u8],
+    pBsBuf: &'a mut Vec<u8>,
     pSeaScratch: &'a mut SeaScratch,
     pMb: Option<crate::safe::mb_grid::MbWindow<'a, SMB>>,
     bands: SlicePicBands<'a>,
@@ -1002,21 +1045,27 @@ fn WritePrefixNalForSlice(
     pSlice: &mut SSlice,
     eNalRefIdc: EWelsNalRefIdc,
     eNalType: EWelsNalUnitType,
-    pSliceBsBuf: &mut [u8],
-) {
+    pSliceBsBuf: &mut Vec<u8>,
+) -> i32 {
     if eNalRefIdc != EWelsNalRefIdc::NRI_PRI_LOWEST {
+        let pos = pSlice.sSliceBs.sBsWrite.pos();
+        if ensure_rbsp_headroom(pSliceBsBuf, pos, 16).is_err() {
+            return ENC_RETURN_MEMALLOCERR;
+        }
         WelsLoadNalForSlice(
             &mut pSlice.sSliceBs,
             EWelsNalUnitType::NAL_UNIT_PREFIX as i32,
             eNalRefIdc as i32,
         );
-        let buf = pSliceBsBuf;
-        WelsWriteSVCPrefixNal(
-            buf,
+        let ret = WelsWriteSVCPrefixNal(
+            pSliceBsBuf.as_mut_slice(),
             &mut pSlice.sSliceBs.sBsWrite,
             eNalRefIdc as i32,
             EWelsNalUnitType::NAL_UNIT_CODED_SLICE_IDR == eNalType,
         );
+        if ret != ENC_RETURN_SUCCESS {
+            return ret;
+        }
         WelsUnloadNalForSlice(&mut pSlice.sSliceBs);
     } else {
         // No Prefix NAL Unit RBSP syntax here, but need add NAL Unit Header extension
@@ -1027,6 +1076,7 @@ fn WritePrefixNalForSlice(
         );
         WelsUnloadNalForSlice(&mut pSlice.sSliceBs);
     }
+    ENC_RETURN_SUCCESS
 }
 
 /// One slice, start to finish, on a worker thread: the `InitTask` / `ExecuteTask`
@@ -1040,7 +1090,7 @@ fn EncodeOneSliceInJob(
     iSliceIdx: i32,
     iBsSlot: i32,
     bRecordsTime: bool,
-    pSlotBuf: &mut [u8],
+    pSlotBuf: &mut Vec<u8>,
     pSeaScratch: &mut SeaScratch,
     pSlices: &mut [SSlice],
     // This worker's macroblock windows, one per slice it codes, indexed exactly
@@ -1065,7 +1115,7 @@ fn EncodeOneSliceInJob(
     let Some(mut mb_run) = pMbs.get_mut(kiLocal).and_then(Option::take) else {
         return ENC_RETURN_UNEXPECTED;
     };
-    InitOneSliceInThread(pSlice, iBsSlot, iSliceIdx, pSlotBuf.len());
+    InitOneSliceInThread(pSlice, iBsSlot, iSliceIdx);
     let iReturn = SetSliceBoundaryInfo(current_layer_ref(pCtx), pSlice, iSliceIdx);
     if iReturn != ENC_RETURN_SUCCESS {
         return iReturn;
@@ -1073,22 +1123,23 @@ fn EncodeOneSliceInJob(
     pSlice.sSliceBs.sBsWrite = BsWriter::new();
     let iSliceStart = if bRecordsTime { WelsTime() } else { 0 };
 
-    // The slice's bitstream buffer is the job's partition slot, subsliced to the
-    // claimed size; `uiSize` matches `pSlotBuf.len()` (single writer). The
-    // `pOut` writer option is `None` here: every slice of a forked layer has
-    // its own writer.
+    // The slice's bitstream buffer is the job's partition slot (single writer,
+    // grown on demand). The `pOut` writer option is `None` here: every slice of
+    // a forked layer has its own writer.
     debug_assert_eq!(
         pSlice.uiBufferIdx as i32, iBsSlot,
         "the slice's claimed slot is this job's"
     );
-    let kuiSize = pSlice.sSliceBs.uiSize;
-    let pSliceBsBuf = &mut pSlotBuf[..kuiSize as usize];
+    let pSliceBsBuf = pSlotBuf;
     let mut pCtxOutBs: Option<&mut BsWriter> = None;
 
     // ---- CWelsSliceEncodingTask::ExecuteTask
     let iResult = (|| {
         if bNeedPrefix {
-            WritePrefixNalForSlice(pCtx, pSlice, eNalRefIdc, eNalType, &mut *pSliceBsBuf);
+            let ret = WritePrefixNalForSlice(pCtx, pSlice, eNalRefIdc, eNalType, pSliceBsBuf);
+            if ret != ENC_RETURN_SUCCESS {
+                return ret;
+            }
         }
         WelsLoadNalForSlice(&mut pSlice.sSliceBs, eNalType as i32, eNalRefIdc as i32);
         debug_assert_eq!(iSliceIdx, pSlice.iSliceIdx);
@@ -1595,7 +1646,7 @@ pub fn EncodeFixedSlicesForked(pCtx: &mut sWelsEncCtx, kiSliceCount: i32) -> i32
                     );
                     *job_slot = Some(FixedSliceJob {
                         pCtx,
-                        pBsBuf: buf.as_mut_slice(),
+                        pBsBuf: buf,
                         pSeaScratch: sea_scratch,
                         pSlices: std::mem::take(slices),
                         pMbs: w_mbs,
@@ -1830,7 +1881,7 @@ fn EncodeOnePartitionSizeLimited(
     pCtx: &sWelsEncCtx,
     iPartitionIdx: i32,
     iBsSlot: i32,
-    pSlotBuf: &mut [u8],
+    pSlotBuf: &mut Vec<u8>,
     // This partition's records, moved onto the worker's stack so `set_cur`
     // mutates a thread-local `MbWindow` rather than the caller's job array.
     // A partition whose span is zero codes nothing and carries `None`:
@@ -1859,7 +1910,7 @@ fn EncodeOnePartitionSizeLimited(
         let Some(pSlice) = pBank.pSliceBuffer.get_mut(kiCur) else {
             return ENC_RETURN_UNEXPECTED;
         };
-        InitOneSliceInThread(pSlice, iBsSlot, iPartitionIdx, pSlotBuf.len());
+        InitOneSliceInThread(pSlice, iBsSlot, iPartitionIdx);
         let iReturn = SetSliceBoundaryInfo(current_layer_ref(pCtx), pSlice, iPartitionIdx);
         if iReturn != ENC_RETURN_SUCCESS {
             return iReturn;
@@ -1917,24 +1968,24 @@ fn EncodeOnePartitionSizeLimited(
             let (kpHead, kpTail) = pBank.pSliceBuffer.split_at_mut(kiCurSlot + 1);
             let pSlice = &mut kpHead[kiCurSlot];
             let pNextSlice = kpTail.first_mut();
-            InitOneSliceInThread(pSlice, iBsSlot, iLocalSliceIdx, pSlotBuf.len());
+            InitOneSliceInThread(pSlice, iBsSlot, iLocalSliceIdx);
             kiLastCodedSlot = Some(kiCurSlot);
             pSlice.sSliceBs.sBsWrite = BsWriter::new();
 
-            // The partition slot, subsliced per coded slice — re-taken each
-            // iteration because `InitOneSliceInThread` re-resolves the slice
-            // (and with it the claimed size) after every reallocation. See
-            // `EncodeOneSliceInJob` for the slot/size invariants.
+            // Reborrow the job's partition slot per coded slice; see
+            // `EncodeOneSliceInJob` for the slot invariant.
             debug_assert_eq!(
                 pSlice.uiBufferIdx as i32, iBsSlot,
                 "the slice's claimed slot is this job's"
             );
-            let kuiSize = pSlice.sSliceBs.uiSize;
-            let pSliceBsBuf = &mut pSlotBuf[..kuiSize as usize];
+            let pSliceBsBuf = &mut *pSlotBuf;
             let mut pCtxOutBs: Option<&mut BsWriter> = None;
 
             if bNeedPrefix {
-                WritePrefixNalForSlice(pCtx, pSlice, eNalRefIdc, eNalType, &mut *pSliceBsBuf);
+                let ret = WritePrefixNalForSlice(pCtx, pSlice, eNalRefIdc, eNalType, pSliceBsBuf);
+                if ret != ENC_RETURN_SUCCESS {
+                    return ret;
+                }
             }
             WelsLoadNalForSlice(&mut pSlice.sSliceBs, eNalType as i32, eNalRefIdc as i32);
 
@@ -2143,7 +2194,7 @@ pub fn EncodeSizeLimitedSlicesForked(pCtx: &mut sWelsEncCtx, kiPartitionCnt: i32
                 );
                 *job_slot = Some(SizeLimitedJob {
                     pCtx,
-                    pBsBuf: buf.as_mut_slice(),
+                    pBsBuf: buf,
                     pSeaScratch: sea_scratch,
                     pMb: mb.take(),
                     bands: std::mem::replace(bands, SlicePicBands::empty()),
@@ -2543,7 +2594,11 @@ mod tests {
             let mut param = crate::encoder::param_svc::NewCodingParam();
             param.iMultipleThreadIdc = threads;
             ctx.pSvcParam = Some(param);
-            assert_eq!(RequestMtResource(&mut ctx, 1024, 512, false), 0);
+            assert_eq!(
+                RequestMtResource(&mut ctx, MAX_RBSP_BS_SIZE + 1),
+                ENC_RETURN_INVALIDINPUT
+            );
+            assert_eq!(RequestMtResource(&mut ctx, 512), 0);
             let smt = ctx.pSliceThreading.as_deref().expect("mt resource built");
             assert_eq!(smt.uiThreadBsBufferNum, threads as usize);
             assert_eq!(smt.pool.workers(), threads as usize - 1);
@@ -2602,8 +2657,14 @@ mod tests {
         let mut ctx = make_mt_ctx(SliceMode::SM_FIXEDSLCNUM_SLICE);
         let bs0_len = ctx.pSliceThreading.as_deref().unwrap().pThreadBsBuffer[0].len();
         let bs1_len = ctx.pSliceThreading.as_deref().unwrap().pThreadBsBuffer[1].len();
-        assert_eq!(bs0_len, ctx.iSliceBufferSize[0] as usize);
-        assert_eq!(bs1_len, ctx.iSliceBufferSize[0] as usize);
+        assert_eq!(bs0_len, 16 * 1024);
+        assert_eq!(bs1_len, 16 * 1024);
+        assert!(
+            current_layer_expect(&ctx).sSliceBufferInfo[0]
+                .pSliceBuffer
+                .iter()
+                .all(|s| s.sSliceBs.pBs.as_ref().is_some_and(Vec::is_empty))
+        );
         let bank0_len = current_layer_expect(&ctx).sSliceBufferInfo[0]
             .pSliceBuffer
             .len();
@@ -2649,7 +2710,7 @@ mod tests {
         // 2. SizeLimitedForkGuard unwind restoration.
         let mut ctx = make_mt_ctx(SliceMode::SM_SIZELIMITED_SLICE);
         let bs0_len = ctx.pSliceThreading.as_deref().unwrap().pThreadBsBuffer[0].len();
-        assert_eq!(bs0_len, ctx.iSliceBufferSize[0] as usize);
+        assert_eq!(bs0_len, 16 * 1024);
         let bank0_len = current_layer_expect(&ctx).sSliceBufferInfo[0]
             .pSliceBuffer
             .len();
@@ -2719,7 +2780,7 @@ mod tests {
         let mut param = crate::encoder::param_svc::NewCodingParam();
         param.iMultipleThreadIdc = 2;
         ctx.pSvcParam = Some(param);
-        assert_eq!(RequestMtResource(&mut ctx, 1024, 512, false), 0);
+        assert_eq!(RequestMtResource(&mut ctx, 512), 0);
 
         // Layer with empty `pFirstMbIdxOfSlice` causes `SetSliceBoundaryInfo` to fail.
         let mut dq = Box::new(layer_with_bank(2));
@@ -2789,5 +2850,114 @@ mod tests {
         );
 
         ctx.pSliceThreading = None;
+    }
+
+    #[test]
+    fn write_slice_bs_grows_independent_buffer_for_two_nals() {
+        let mut ctx = Box::new(sWelsEncCtx::new());
+        ctx.ppDqLayerList = vec![Some(Box::new(SDqLayer::default()))];
+        set_current_layer(&mut ctx, Some(LayerIdx(0)));
+
+        let mut slice = SSlice::new();
+        let set_nal = |sl: &mut SSlice, i: usize, ty, start, len| {
+            let n = &mut sl.sSliceBs.sNalList[i];
+            n.sNalExt.sNalUnitHeader.eNalUnitType = ty;
+            n.sNalExt.sNalUnitHeader.uiNalRefIdc = 3;
+            (n.iStartPos, n.iPayloadSize) = (start, len);
+        };
+        slice.sSliceBs.iNalIndex = 2;
+        set_nal(&mut slice, 0, EWelsNalUnitType::NAL_UNIT_PREFIX, 0, 1);
+        set_nal(&mut slice, 1, EWelsNalUnitType::NAL_UNIT_CODED_SLICE, 1, 40);
+
+        let mut raw = vec![0x22u8; 5001];
+        raw[0] = 0x80;
+        let mut size = 0;
+
+        // Empty -> 4 KiB floor; non-empty -> exact 1.5x sum (13 + 67 = 80).
+        slice.sSliceBs.pBs = Some(Vec::new());
+        assert_eq!(
+            WriteSliceBs(&ctx, &mut slice, 0, &mut size, &raw),
+            ENC_RETURN_SUCCESS
+        );
+        assert_eq!(
+            (slice.sSliceBs.iNalLen, size, slice.sSliceBs.uiBsPos),
+            ([9, 45], 54, 54)
+        );
+        assert_eq!(
+            slice.sSliceBs.pBs.as_ref().unwrap().len(),
+            MIN_SLICE_BS_ALLOC
+        );
+
+        slice.sSliceBs.pBs = Some(vec![0u8; 4]);
+        assert_eq!(
+            WriteSliceBs(&ctx, &mut slice, 0, &mut size, &raw),
+            ENC_RETURN_SUCCESS
+        );
+        assert_eq!(slice.sSliceBs.pBs.as_ref().unwrap().len(), 80);
+
+        // >4 KiB two-NAL slice grows to exact aligned sum (13 + 7507 = 7520) in one shot.
+        slice.sSliceBs.pBs = Some(Vec::new());
+        slice.sSliceBs.sNalList[1].iPayloadSize = 5000;
+        assert_eq!(
+            WriteSliceBs(&ctx, &mut slice, 0, &mut size, &raw),
+            ENC_RETURN_SUCCESS
+        );
+        assert_eq!(slice.sSliceBs.pBs.as_ref().unwrap().len(), 7520);
+
+        // Negative offset fails without allocating.
+        slice.sSliceBs.pBs = Some(Vec::new());
+        slice.sSliceBs.sNalList[0].iStartPos = -1;
+        assert_eq!(
+            WriteSliceBs(&ctx, &mut slice, 0, &mut size, &raw),
+            ENC_RETURN_UNEXPECTED
+        );
+        assert!(slice.sSliceBs.pBs.as_ref().unwrap().is_empty());
+
+        // `WritePrefixNalForSlice` grows a tiny worker RBSP slot.
+        let mut slot = vec![0u8; 1];
+        slice.sSliceBs = Default::default();
+        assert_eq!(
+            WritePrefixNalForSlice(
+                &ctx,
+                &mut slice,
+                EWelsNalRefIdc::NRI_PRI_HIGHEST,
+                EWelsNalUnitType::NAL_UNIT_CODED_SLICE_IDR,
+                &mut slot,
+            ),
+            ENC_RETURN_SUCCESS
+        );
+        assert!(slot.len() >= 16 && slice.sSliceBs.iNalIndex == 1);
+    }
+
+    #[test]
+    fn append_slice_to_frame_bs_grows_nal_len_slots() {
+        use crate::encoder::svc_encode_slice::SliceIdx;
+
+        let mut ctx = Box::new(sWelsEncCtx::new());
+        let mut dq = Box::new(SDqLayer::default());
+        let make_slice = |b: u8, n: usize| {
+            let mut s = SSlice::new();
+            s.sSliceBs.pBs = Some(vec![b; n]);
+            (s.sSliceBs.uiBsPos, s.sSliceBs.iNalIndex, s.sSliceBs.iNalLen) =
+                (n as u32, 1, [n as i32, 0]);
+            s
+        };
+        dq.sSliceBufferInfo[0].pSliceBuffer = vec![make_slice(0xA1, 10), make_slice(0xB2, 12)];
+        dq.ppSliceInLayer = vec![
+            SliceIdx { bank: 0, offset: 0 },
+            SliceIdx { bank: 0, offset: 1 },
+        ];
+        ctx.ppDqLayerList = vec![Some(dq)];
+        set_current_layer(&mut ctx, Some(LayerIdx(0)));
+        ctx.pFrameBs = vec![0u8; 4];
+        ctx.pOut = Some(SWelsEncoderOutput::try_new_boxed(16, 2).unwrap());
+        ctx.out_mut().advance_nal_len_base(2);
+
+        let mut lbi = SLayerBSInfo::default();
+        assert_eq!(AppendSliceToFrameBs(&mut ctx, &mut lbi, 2), 22);
+        assert_eq!((ctx.iEncoderError, lbi.iNalCount), (ENC_RETURN_SUCCESS, 2));
+        assert_eq!(&ctx.pFrameBs[..10], &[0xA1; 10]);
+        assert_eq!(&ctx.pFrameBs[10..22], &[0xB2; 12]);
+        assert_eq!(&ctx.out().sNalLen[2..4], &[10, 12]);
     }
 }

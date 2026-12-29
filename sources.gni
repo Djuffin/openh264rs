@@ -164,6 +164,7 @@ openh264rs_integration_tests = [
   "tests/decoder_reachability_sweep.rs",
   "tests/decoder_resolution_change_test.rs",
   "tests/encode_options_test.rs",
+  "tests/encoder_buffer_growth_test.rs",
   "tests/encoder_ext_test.rs",
   "tests/encoder_force_idr_ltr_test.rs",
   "tests/encoder_output_sha1_test.rs",

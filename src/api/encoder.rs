@@ -375,7 +375,6 @@ impl Encoder {
         self.0.set_bits_vary_percentage(pct)
     }
 
-    #[allow(unsafe_code)]
     pub(crate) fn slice_layer_nal_lengths(&self, ptr: *const i32, count: usize) -> &[i32] {
         if !self.0.m_bInitialFlag || ptr.is_null() || count == 0 {
             return &[];
@@ -407,14 +406,7 @@ impl Encoder {
         let Some(end) = elem_off.checked_add(count) else {
             return &[];
         };
-        let Some(sub) = nal_lens.get(elem_off..end) else {
-            return &[];
-        };
-        // SAFETY: `sub` is an in-bounds `&[AtomicI32]` slice borrowed from `&self`.
-        // `AtomicI32` has the same size, alignment, and bit validity as `i32`, and
-        // `&self` (`&Encoder`) prevents any concurrent or re-entrant mutation of
-        // `out.sNalLen` for the lifetime of the returned slice.
-        unsafe { std::slice::from_raw_parts(sub.as_ptr().cast::<i32>(), sub.len()) }
+        nal_lens.get(elem_off..end).unwrap_or(&[])
     }
 
     pub(crate) fn slice_layer_bs_buf(&self, ptr: *const u8, len: usize) -> &[u8] {

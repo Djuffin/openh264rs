@@ -102,6 +102,40 @@ pub(crate) fn try_vec_zeroed<T: Zeroable>(len: usize) -> Result<Vec<T>, ()> {
     }
 }
 
+/// Fallibly grows `buf` to at least `min_len` bytes (capped at `max_len`),
+/// expanding by 1.5x (`len + len / 2`) to amortize repeated growth while
+/// capping high-water-mark overhead at 50%, and rounding up to a 4-byte
+/// boundary. Copies only the active `buf[..used_len]` prefix into a new
+/// demand-zeroed allocation via [`try_vec_zeroed`], leaving `buf` untouched on
+/// allocation failure or cap overflow.
+///
+/// Returns `Ok(true)` when `buf` was reallocated and `Ok(false)` when `buf.len()`
+/// was already at least `min_len`.
+pub(crate) fn try_grow_zeroed(
+    buf: &mut Vec<u8>,
+    used_len: usize,
+    min_len: usize,
+    max_len: usize,
+) -> Result<bool, ()> {
+    debug_assert!(used_len <= buf.len());
+    debug_assert!(used_len <= min_len);
+    let len = buf.len();
+    if min_len <= len {
+        return Ok(false);
+    }
+    if min_len > max_len {
+        return Err(());
+    }
+    let grown = len.saturating_add(len >> 1).max(min_len);
+    let aligned = grown.checked_add(3).map_or(max_len, |n| n & !3);
+    let new_len = aligned.min(max_len);
+    debug_assert!(new_len >= min_len);
+    let mut new_buf = try_vec_zeroed(new_len)?;
+    new_buf[..used_len].copy_from_slice(&buf[..used_len]);
+    *buf = new_buf;
+    Ok(true)
+}
+
 #[derive(Clone, Debug)]
 pub struct AnnexBUnits<'a> {
     bitstream: &'a [u8],
@@ -278,5 +312,40 @@ mod tests {
                 .collect();
             check_buf(&buf);
         }
+    }
+
+    #[test]
+    fn try_grow_zeroed_handles_noop_growth_clamping_and_errors() {
+        let mut buf = vec![0xAA; 16];
+        buf[..4].copy_from_slice(&[1, 2, 3, 4]);
+        let ptr = buf.as_ptr();
+        assert_eq!(try_grow_zeroed(&mut buf, 4, 16, 64), Ok(false));
+        assert_eq!((buf.as_ptr(), buf.len()), (ptr, 16));
+
+        // 1.5x growth (16 -> 24) copies `..used_len` and zeroes the rest.
+        assert_eq!(try_grow_zeroed(&mut buf, 4, 17, 64), Ok(true));
+        assert_eq!(buf.len(), 24);
+        assert_eq!(&buf[..4], &[1, 2, 3, 4]);
+        assert!(buf[4..].iter().all(|&b| b == 0));
+
+        // 4-byte alignment (12 * 1.5 = 18 -> 20) and progress from 0 and 1.
+        let (mut odd, mut empty, mut one) = (vec![0x7F; 12], Vec::new(), vec![0x55; 1]);
+        assert_eq!(try_grow_zeroed(&mut odd, 1, 13, 64), Ok(true));
+        assert_eq!(odd.len(), 20);
+        assert_eq!(try_grow_zeroed(&mut empty, 0, 17, 64), Ok(true));
+        assert_eq!(empty.len(), 20);
+        assert_eq!(try_grow_zeroed(&mut one, 1, 2, 64), Ok(true));
+        assert_eq!(one, [0x55, 0, 0, 0]);
+
+        // Jump past 1.5x, clamp to aligned/unaligned `max_len`, fail intact above `max_len`.
+        assert_eq!(try_grow_zeroed(&mut buf, 4, 70, 72), Ok(true));
+        assert_eq!(buf.len(), 72);
+        assert_eq!(try_grow_zeroed(&mut buf, 4, 73, 73), Ok(true));
+        let ptr = buf.as_ptr();
+        assert_eq!(try_grow_zeroed(&mut buf, 4, 74, 73), Err(()));
+        assert_eq!(
+            (buf.as_ptr(), buf.len(), &buf[..4]),
+            (ptr, 73, &[1, 2, 3, 4][..])
+        );
     }
 }

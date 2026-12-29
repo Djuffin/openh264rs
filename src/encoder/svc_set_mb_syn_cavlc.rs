@@ -62,9 +62,6 @@ pub const CHROMA_AC: i32 = 4;
 
 pub const CHROMA_DC_NC_OFFSET: i8 = 17;
 
-pub const MAX_MACROBLOCK_SIZE_IN_BYTE: usize = 400;
-pub const MAX_MACROBLOCK_SIZE_IN_BYTE_x2: usize = MAX_MACROBLOCK_SIZE_IN_BYTE << 1; // 800
-
 pub use crate::encoder::error_code::{
     ENC_RETURN_SUCCESS, ENC_RETURN_UNEXPECTED, ENC_RETURN_VLCOVERFLOWFOUND,
 };
@@ -532,32 +529,6 @@ pub fn WelsSpatialWriteSubMbPred(
     pBs.end_local(lbs);
 }
 
-/// Checks bitstream buffer safety threshold.
-///
-/// Matches `int32_t CheckBitstreamBuffer (const uint32_t kuiSliceIdx, sWelsEncCtx* pEncCtx, SBitStringAux* pBs)`
-///
-/// The C++ computes `iLeftLength = pEndBuf - pCurBuf - 1` as a signed pointer difference
-/// and compares it twice. Both comparisons stay in comparison form against `pos`/`len`
-/// rather than as a subtraction: `len - pos - 1` on `usize` wraps to a huge number
-/// exactly where the signed original goes negative, which turns an overflow report into
-/// a silent pass.
-///
-///   `iLeftLength > 0`  <=>  `pos + 1 < len`
-///   `iLeftLength < K`  <=>  `len < pos + 1 + K`   (true when `pos >= len`, where the
-///                                                  signed form is negative)
-pub fn CheckBitstreamBuffer(
-    _kuiSliceIdx: u32,
-    _pEncCtx: &sWelsEncCtx,
-    buf: &[u8],
-    pBs: &BsWriter,
-) -> i32 {
-    let (pos, len) = (pBs.pos(), buf.len());
-    if pBs.is_overflow() || len < pos + 1 + MAX_MACROBLOCK_SIZE_IN_BYTE_x2 {
-        return ENC_RETURN_VLCOVERFLOWFOUND;
-    }
-    ENC_RETURN_SUCCESS
-}
-
 /// Top-level macroblock CAVLC bitstream serialization function.
 ///
 /// Matches `int32_t WelsSpatialWriteMbSyn (sWelsEncCtx* pEncCtx, SSlice* pSlice, SMB* pCurMb)`
@@ -646,8 +617,7 @@ fn write_coded_mb_syn_cavlc(
         return ENC_RETURN_VLCOVERFLOWFOUND;
     }
 
-    // Check the left buffer
-    CheckBitstreamBuffer(pSlice.iSliceIdx as u32, pEncCtx, &*pSliceBsBuf, &*pBs)
+    ENC_RETURN_SUCCESS
 }
 
 pub fn WelsSpatialWriteMbSyn(
