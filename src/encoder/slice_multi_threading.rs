@@ -55,8 +55,8 @@ pub use crate::encoder::rc::SWelsSvcRc;
 pub use crate::encoder::svc_encode_slice::SDqLayer;
 pub use crate::encoder::svc_encode_slice::SSlice;
 use crate::encoder::svc_encode_slice::{
-    InitOneSliceInThread, SetSliceBoundaryInfo, TakenFramePics, WelsCodeOneSlice,
-    current_layer_ref, with_sea_scratch,
+    InitOneSliceInThread, MAX_MACROBLOCK_SIZE_IN_BYTE_x2, SetSliceBoundaryInfo, TakenFramePics,
+    WelsCodeOneSlice, current_layer_ref, with_sea_scratch,
 };
 use crate::encoder::svc_encode_slice::{LayerIdx, set_current_layer};
 use crate::encoder::svc_encode_slice::{
@@ -448,44 +448,57 @@ pub fn DynamicAdjustSlicePEncCtxAll(pCurDq: &mut SDqLayer, pRunLength: &[i32]) -
 /// Allocates and initializes multithreading synchronization resources and thread-local bitstream buffers.
 pub fn RequestMtResource(
     ctx: &mut sWelsEncCtx,
-    iCountBsLen: i32,
-    _iMaxSliceBufferSize: i32,
-    bDynamicSlice: bool,
+    count_bs_len: i32,
+    max_slice_buffer_size: i32,
+    _dynamic_slice: bool,
 ) -> i32 {
-    if iCountBsLen <= 0 {
+    if count_bs_len <= 0 || max_slice_buffer_size <= 0 {
         return ENC_RETURN_INVALIDINPUT;
     }
 
-    let iThreadNum = ctx.param().iMultipleThreadIdc as i32;
+    let thread_num = ctx.param().iMultipleThreadIdc as i32;
 
-    if iThreadNum <= 0 {
+    if thread_num <= 0 {
         return ENC_RETURN_INVALIDINPUT;
     }
 
-    let mut pSmt = Box::new(SSliceThreading::default());
+    let mut smt = Box::new(SSliceThreading::default());
 
     // The fork is as wide as the buffers, so the buffers are counted from
     // `iMultipleThreadIdc`, already clipped to `[1, MAX_THREADS_NUM]` by
     // `ParamValidationExt`.
-    let iThreadBufferNum = (iThreadNum as usize).min(MAX_THREADS_NUM);
-    let _ = bDynamicSlice;
+    let thread_buffer_num = (thread_num as usize).min(MAX_THREADS_NUM);
 
-    pSmt.uiThreadBsBufferNum = iThreadBufferNum;
-    for i in 0..iThreadBufferNum {
-        let Ok(buf) = crate::try_vec_zeroed(iCountBsLen as usize) else {
+    // Each worker codes one slice at a time into its slot and immediately
+    // encapsulates it into `SWelsSliceBs::pBs` (sized to
+    // `iSliceBufferSize[did] <= max_slice_buffer_size`), so a full-frame
+    // `count_bs_len` slot is unnecessary. Keep enough trailing room so the
+    // slice/CAVLC/CABAC `1 + MAX_MACROBLOCK_SIZE_IN_BYTE_x2` guard does not
+    // trip on tiny buffers where `WelsEncodeNal` (`n + n / 2 <= uiBsSize`)
+    // would still succeed (only adds bytes when `max_slice_buffer_size <= 2400`).
+    let max_slice_buffer_size = max_slice_buffer_size as usize;
+    let count_bs_len = count_bs_len as usize;
+    let min_for_headroom = (max_slice_buffer_size * 2) / 3 + 1 + MAX_MACROBLOCK_SIZE_IN_BYTE_x2;
+    let slot_size = max_slice_buffer_size
+        .max(min_for_headroom)
+        .min(count_bs_len);
+
+    smt.uiThreadBsBufferNum = thread_buffer_num;
+    for i in 0..thread_buffer_num {
+        let Ok(buf) = crate::try_vec_zeroed(slot_size) else {
             return ENC_RETURN_MEMALLOCERR;
         };
-        pSmt.pThreadBsBuffer[i] = buf;
+        smt.pThreadBsBuffer[i] = buf;
     }
     // Spawn `N - 1` background workers: the calling thread runs slot 0 directly
     // via `WorkerPool::for_each_mut`, avoiding oversubscription (`N + 1` runnable
     // threads for `N` jobs) and eliminating the spurious worker wake/re-park cycle
     // every frame. A thread the OS refuses is the same failure as a buffer it refuses.
-    pSmt.pool = match WorkerPool::try_new(iThreadBufferNum.saturating_sub(1)) {
+    smt.pool = match WorkerPool::try_new(thread_buffer_num.saturating_sub(1)) {
         Ok(pool) => pool,
         Err(_) => return ENC_RETURN_MEMALLOCERR,
     };
-    ctx.pSliceThreading = Some(pSmt);
+    ctx.pSliceThreading = Some(smt);
 
     ENC_RETURN_SUCCESS
 }
@@ -1052,7 +1065,7 @@ fn EncodeOneSliceInJob(
     let Some(mut mb_run) = pMbs.get_mut(kiLocal).and_then(Option::take) else {
         return ENC_RETURN_UNEXPECTED;
     };
-    InitOneSliceInThread(pCtx, pSlice, iBsSlot, iSliceIdx);
+    InitOneSliceInThread(pSlice, iBsSlot, iSliceIdx, pSlotBuf.len());
     let iReturn = SetSliceBoundaryInfo(current_layer_ref(pCtx), pSlice, iSliceIdx);
     if iReturn != ENC_RETURN_SUCCESS {
         return iReturn;
@@ -1061,9 +1074,9 @@ fn EncodeOneSliceInJob(
     let iSliceStart = if bRecordsTime { WelsTime() } else { 0 };
 
     // The slice's bitstream buffer is the job's partition slot, subsliced to the
-    // claimed size; `uiSize` cannot exceed the slot (both are `iCountBsLen`,
-    // single writer). The `pOut` writer option is `None` here: every slice of a
-    // forked layer has its own writer.
+    // claimed size; `uiSize` matches `pSlotBuf.len()` (single writer). The
+    // `pOut` writer option is `None` here: every slice of a forked layer has
+    // its own writer.
     debug_assert_eq!(
         pSlice.uiBufferIdx as i32, iBsSlot,
         "the slice's claimed slot is this job's"
@@ -1846,7 +1859,7 @@ fn EncodeOnePartitionSizeLimited(
         let Some(pSlice) = pBank.pSliceBuffer.get_mut(kiCur) else {
             return ENC_RETURN_UNEXPECTED;
         };
-        InitOneSliceInThread(pCtx, pSlice, iBsSlot, iPartitionIdx);
+        InitOneSliceInThread(pSlice, iBsSlot, iPartitionIdx, pSlotBuf.len());
         let iReturn = SetSliceBoundaryInfo(current_layer_ref(pCtx), pSlice, iPartitionIdx);
         if iReturn != ENC_RETURN_SUCCESS {
             return iReturn;
@@ -1904,7 +1917,7 @@ fn EncodeOnePartitionSizeLimited(
             let (kpHead, kpTail) = pBank.pSliceBuffer.split_at_mut(kiCurSlot + 1);
             let pSlice = &mut kpHead[kiCurSlot];
             let pNextSlice = kpTail.first_mut();
-            InitOneSliceInThread(pCtx, pSlice, iBsSlot, iLocalSliceIdx);
+            InitOneSliceInThread(pSlice, iBsSlot, iLocalSliceIdx, pSlotBuf.len());
             kiLastCodedSlot = Some(kiCurSlot);
             pSlice.sSliceBs.sBsWrite = BsWriter::new();
 
@@ -2589,6 +2602,8 @@ mod tests {
         let mut ctx = make_mt_ctx(SliceMode::SM_FIXEDSLCNUM_SLICE);
         let bs0_len = ctx.pSliceThreading.as_deref().unwrap().pThreadBsBuffer[0].len();
         let bs1_len = ctx.pSliceThreading.as_deref().unwrap().pThreadBsBuffer[1].len();
+        assert_eq!(bs0_len, ctx.iSliceBufferSize[0] as usize);
+        assert_eq!(bs1_len, ctx.iSliceBufferSize[0] as usize);
         let bank0_len = current_layer_expect(&ctx).sSliceBufferInfo[0]
             .pSliceBuffer
             .len();
@@ -2634,6 +2649,7 @@ mod tests {
         // 2. SizeLimitedForkGuard unwind restoration.
         let mut ctx = make_mt_ctx(SliceMode::SM_SIZELIMITED_SLICE);
         let bs0_len = ctx.pSliceThreading.as_deref().unwrap().pThreadBsBuffer[0].len();
+        assert_eq!(bs0_len, ctx.iSliceBufferSize[0] as usize);
         let bank0_len = current_layer_expect(&ctx).sSliceBufferInfo[0]
             .pSliceBuffer
             .len();

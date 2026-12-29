@@ -719,11 +719,44 @@ pub fn RequestMemorySvc(
                 + MAX_MACROBLOCK_SIZE_IN_BYTE_x2;
             iMaxLayerBsSize = iSliceBufferSize * uiMaxSliceNumEstimation as i32;
         } else {
-            if ctx.param().bUseLoadBalancing {
-                iSliceBufferSize = iLayerBsSize + MAX_MACROBLOCK_SIZE_IN_BYTE_x2;
-            } else {
+            // Dynamic load balancing can shift nearly all macroblocks into one
+            // slice, so it needs a full-layer buffer per slice. When
+            // `DynamicAdjustSlicing` cannot rebalance (`SM_FIXEDSLCNUM_SLICE`
+            // with `iMultipleThreadIdc < uiSliceNum` or odd `uiSliceNum`),
+            // scale by the largest validated slice in `uiSliceMbNum` instead of
+            // `1 / uiSliceNum` so GOM- and remainder-aligned skewed splits keep
+            // ~2x headroom without paying a full layer per slice. Keep the
+            // full-layer size for single-slice, `SM_RASTER_SLICE`, and
+            // unvalidated calls whose `uiSliceMbNum` entries do not sum to the
+            // frame's macroblocks.
+            let full_layer_size = iLayerBsSize + MAX_MACROBLOCK_SIZE_IN_BYTE_x2;
+            let threads = u32::from(ctx.param().iMultipleThreadIdc);
+            let can_rebalance = threads >= kuiSliceNum && kuiSliceNum.is_multiple_of(2);
+            if !ctx.param().bUseLoadBalancing {
                 iSliceBufferSize =
                     ((iLayerBsSize / kuiSliceNum as i32) << 1) + MAX_MACROBLOCK_SIZE_IN_BYTE_x2;
+            } else if kuiSliceMode == SliceModeEnum::SM_FIXEDSLCNUM_SLICE
+                && kuiSliceNum > 1
+                && !can_rebalance
+            {
+                let total_mb =
+                    i64::from((kiVideoWidth + 15) >> 4) * i64::from((kiVideoHeight + 15) >> 4);
+                let max_mb = ctx.param().sSpatialLayers[iIndex as usize]
+                    .sSliceArgument
+                    .uiSliceMbNum
+                    .get(..kuiSliceNum as usize)
+                    .filter(|s| s.iter().map(|&m| i64::from(m)).sum::<i64>() == total_mb)
+                    .and_then(|s| s.iter().copied().max())
+                    .unwrap_or(0);
+                iSliceBufferSize = if max_mb > 0 && total_mb > 0 {
+                    let scaled = (i64::from(iLayerBsSize) * i64::from(max_mb)) / total_mb;
+                    (scaled * 2 + i64::from(MAX_MACROBLOCK_SIZE_IN_BYTE_x2))
+                        .min(i64::from(full_layer_size)) as i32
+                } else {
+                    full_layer_size
+                };
+            } else {
+                iSliceBufferSize = full_layer_size;
             }
             iMaxLayerBsSize = iSliceBufferSize * kuiSliceNum as i32;
         }

@@ -2695,19 +2695,19 @@ pub fn InitAllSlicesInThread(pCtx: &mut sWelsEncCtx) -> i32 {
 }
 
 pub fn InitOneSliceInThread(
-    pCtx: &sWelsEncCtx,
-    pSlice: &mut SSlice,
-    kiSlcBuffIdx: i32,
-    kiSliceIdx: i32,
+    slice: &mut SSlice,
+    slc_buff_idx: i32,
+    slice_idx: i32,
+    bs_buf_size: usize,
 ) {
-    pSlice.iSliceIdx = kiSliceIdx;
-    pSlice.uiBufferIdx = kiSlcBuffIdx as u32;
+    slice.iSliceIdx = slice_idx;
+    slice.uiBufferIdx = slc_buff_idx as u32;
 
-    pSlice.sSliceBs.uiBsPos = 0;
-    pSlice.sSliceBs.iNalIndex = 0;
+    slice.sSliceBs.uiBsPos = 0;
+    slice.sSliceBs.iNalIndex = 0;
     // `uiBufferIdx` above names the thread's bs buffer,
-    // `pThreadBsBuffer[kiSlcBuffIdx]`.
-    pSlice.sSliceBs.uiSize = pCtx.iFrameBsSize as u32;
+    // `pThreadBsBuffer[slc_buff_idx]`.
+    slice.sSliceBs.uiSize = bs_buf_size as u32;
 }
 
 pub fn InitSliceThreadInfo(
