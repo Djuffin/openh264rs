@@ -16,14 +16,33 @@ pub struct DecodeStreamResult {
     pub state_union: DECODING_STATE,
 }
 
-/// Appends the cropped I420 planes (`Y`, then `U`, then `V`) of `buf_info` into `hasher`.
+/// Appends the cropped planar YUV planes (`Y`, then `U`, then `V`) of `buf_info` into `hasher`.
+///
+/// 8-bit `videoFormatI420` frames hash raw `u8` samples; 9-bit (`videoFormatI009`) and 10-bit
+/// (`videoFormatI010`) frames hash native LSB-aligned `u16` samples in little-endian byte order,
+/// matching FFmpeg's `rawvideo` `yuv420p9le` / `yuv420p10le` byte layout.
 pub fn update_hash_from_frame(hasher: &mut Sha1Hasher, dec: &Decoder, buf_info: &SBufferInfo) {
-    for row in buf_info
-        .y_rows(dec)
-        .chain(buf_info.u_rows(dec))
-        .chain(buf_info.v_rows(dec))
+    let fmt = buf_info.UsrData.sys().iFormat;
+    if fmt == EVideoFormatType::videoFormatI010 as i32
+        || fmt == EVideoFormatType::videoFormatI009 as i32
     {
-        hasher.update(row);
+        for row in buf_info
+            .y_rows_u16(dec)
+            .chain(buf_info.u_rows_u16(dec))
+            .chain(buf_info.v_rows_u16(dec))
+        {
+            for &sample in row {
+                hasher.update(&sample.to_le_bytes());
+            }
+        }
+    } else {
+        for row in buf_info
+            .y_rows(dec)
+            .chain(buf_info.u_rows(dec))
+            .chain(buf_info.v_rows(dec))
+        {
+            hasher.update(row);
+        }
     }
 }
 

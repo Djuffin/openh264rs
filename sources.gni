@@ -157,6 +157,7 @@ openh264rs_integration_tests = [
   "tests/api_param_bounds_test.rs",
   "tests/decoder_conformance_test.rs",
   "tests/decoder_error_reporting_parity.rs",
+  "tests/decoder_high10_conformance_test.rs",
   "tests/decoder_high_profile_conformance_test.rs",
   "tests/decoder_nodelay_parity_test.rs",
   "tests/decoder_numref_change_test.rs",
