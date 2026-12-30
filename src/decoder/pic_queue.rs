@@ -38,10 +38,8 @@
 #![allow(non_snake_case, non_camel_case_types, non_upper_case_globals)]
 #![forbid(unsafe_code)]
 
-use std::sync::Arc;
-
 use crate::decoder::decoder_context::MAX_DPB_COUNT;
-use crate::decoder::progressive_pic::{PicReader, PicWriter, ProgressivePic};
+use crate::decoder::progressive_pic::{PicFormat, PicReader, PicWriter, ProgressivePic};
 
 // ============================================================================
 // Constants & Geometry Macro Definitions
@@ -66,14 +64,14 @@ pub enum AcquireError {
     OutOfMemory,
 }
 
-/// Progressive picture pool backed by lazily allocated `Arc<ProgressivePic>`
+/// Progressive picture pool backed by lazily allocated [`ProgressivePic`]
 /// slots, recycling `PicWriter` / `PicReader` in LIFO reclaim order (with ties
 /// between slots unpinned in the same check broken by acquire order) whenever
-/// `Arc::strong_count == 1`.
+/// `strong_count == 1`.
 #[derive(Debug)]
 pub struct ProgressivePicPool {
     /// Lazily allocated backing slots (`slots.len() <= max_capacity`).
-    slots: Vec<Arc<ProgressivePic>>,
+    slots: Vec<ProgressivePic>,
     /// Indices into `slots` that were pinned (`strong_count > 1`) when last
     /// checked, maintained in acquire order (oldest first, newest last) so that
     /// when multiple slots become free between two `acquire()` calls, the more
@@ -87,18 +85,38 @@ pub struct ProgressivePicPool {
     width_px: i32,
     height_px: i32,
     parse_only: bool,
+    format: PicFormat,
     next_frame_id: u64,
 }
 
 impl ProgressivePicPool {
-    /// Creates a lazy pool with logical capacity `capacity`, eagerly allocating
-    /// only the first slot (empty planes when `parse_only`) to validate
+    /// Creates a lazy 8-bit 4:2:0 pool with logical capacity `capacity`, eagerly
+    /// allocating only the first slot (empty planes when `parse_only`) to validate
     /// geometry and reserve the initial buffer.
+    #[cfg(test)]
     pub fn try_new(
         parse_only: bool,
         capacity: usize,
         width_px: i32,
         height_px: i32,
+    ) -> Option<Self> {
+        Self::try_new_with_format(
+            parse_only,
+            capacity,
+            width_px,
+            height_px,
+            PicFormat::I420_8BIT,
+        )
+    }
+
+    /// Creates a lazy pool with the specified [`PicFormat`], eagerly allocating
+    /// only the first slot to validate geometry and reserve the initial buffer.
+    pub fn try_new_with_format(
+        parse_only: bool,
+        capacity: usize,
+        width_px: i32,
+        height_px: i32,
+        format: PicFormat,
     ) -> Option<Self> {
         if capacity == 0 {
             return None;
@@ -110,7 +128,7 @@ impl ProgressivePicPool {
         let mut free = Vec::new();
         free.try_reserve_exact(capacity).ok()?;
 
-        let first = ProgressivePic::try_new_with_mode(width_px, height_px, parse_only)?;
+        let first = ProgressivePic::try_new_with_format(width_px, height_px, parse_only, format)?;
         slots.push(first);
         free.push(0);
 
@@ -122,6 +140,7 @@ impl ProgressivePicPool {
             width_px,
             height_px,
             parse_only,
+            format,
             next_frame_id: 1,
         })
     }
@@ -129,6 +148,11 @@ impl ProgressivePicPool {
     #[inline]
     pub fn capacity(&self) -> usize {
         self.max_capacity
+    }
+
+    #[inline]
+    pub fn format(&self) -> PicFormat {
+        self.format
     }
 
     /// Allocates a monotonic non-zero frame identifier for a decoded/gap frame.
@@ -158,7 +182,7 @@ impl ProgressivePicPool {
         let slots = &self.slots;
         let free = &mut self.free;
         self.pinned.retain(|&idx| {
-            if Arc::strong_count(&slots[idx]) == 1 {
+            if slots[idx].strong_count() == 1 {
                 free.push(idx);
                 false
             } else {
@@ -183,9 +207,13 @@ impl ProgressivePicPool {
             return Ok(pair);
         }
         if self.slots.len() < self.max_capacity {
-            let mut pic =
-                ProgressivePic::try_new_with_mode(self.width_px, self.height_px, self.parse_only)
-                    .ok_or(AcquireError::OutOfMemory)?;
+            let mut pic = ProgressivePic::try_new_with_format(
+                self.width_px,
+                self.height_px,
+                self.parse_only,
+                self.format,
+            )
+            .ok_or(AcquireError::OutOfMemory)?;
             let frame_id = self.alloc_frame_id();
             let pair = ProgressivePic::open(&mut pic, frame_id, inline)
                 .ok_or(AcquireError::OutOfMemory)?;
@@ -201,8 +229,12 @@ impl ProgressivePicPool {
     /// slots are temporarily pinned (e.g., buffered in `ReorderQueue` during a
     /// multi-AU call). Dropping the returned handles frees the picture automatically.
     pub fn alloc_detached(&mut self, inline: bool) -> Option<(PicWriter, PicReader)> {
-        let mut pic =
-            ProgressivePic::try_new_with_mode(self.width_px, self.height_px, self.parse_only)?;
+        let mut pic = ProgressivePic::try_new_with_format(
+            self.width_px,
+            self.height_px,
+            self.parse_only,
+            self.format,
+        )?;
         let frame_id = self.alloc_frame_id();
         ProgressivePic::open(&mut pic, frame_id, inline)
     }
@@ -242,7 +274,7 @@ impl ProgressivePicPool {
     pub fn shrink(&mut self, new_capacity: usize) -> bool {
         let target = new_capacity.max(1).min(self.max_capacity);
         self.reclaim_free();
-        let mut old_slots: Vec<Option<Arc<ProgressivePic>>> = Vec::new();
+        let mut old_slots: Vec<Option<ProgressivePic>> = Vec::new();
         if old_slots.try_reserve_exact(self.slots.len()).is_err() {
             return false;
         }

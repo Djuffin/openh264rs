@@ -49,6 +49,7 @@
 use std::sync::Arc;
 
 use crate::common::macros::WELS_ALIGN;
+use crate::decoder::parameter_sets::SSps;
 use crate::decoder::pic_queue::{PADDING_LENGTH, PICTURE_RESOLUTION_ALIGNMENT};
 use crate::decoder::picture::{LIST_A, MB_BLOCK4x4_NUM, MV_A};
 pub use crate::decoder::row_split::RefFailed;
@@ -56,7 +57,7 @@ use crate::decoder::row_split::{
     PlaneSpecInit, RowLayout, RowSplit, RowSplitJobReader, RowSplitReader, RowSplitWriter,
 };
 use crate::safe::mb_grid::MbDims;
-use crate::safe::plane::{PlaneBand, PlaneBandMut};
+use crate::safe::plane::{PlaneBand, PlaneBand16, PlaneBandMut, PlaneBandMut16};
 
 pub(crate) const PAD_LUMA: usize = PADDING_LENGTH as usize;
 pub(crate) const PAD_CHROMA: usize = PAD_LUMA >> 1;
@@ -65,6 +66,85 @@ pub(crate) const ROW_PX_CHROMA: usize = 8;
 
 type MvRow = [[i16; MV_A]; MB_BLOCK4x4_NUM];
 type RefRow = [i8; MB_BLOCK4x4_NUM];
+
+/// Per-picture pixel storage format (bit depths and chroma subsampling).
+///
+/// Stored inline in [`PicHeader`] and tracked by [`crate::decoder::pic_queue::ProgressivePicPool`]
+/// so bit-depth or chroma-format transitions cleanly reallocate picture buffers.
+/// Designed to extend naturally to monochrome (`chroma_format_idc == 0`) and
+/// 4:4:4 (`chroma_format_idc == 3`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PicFormat {
+    pub bit_depth_luma: u8,
+    pub bit_depth_chroma: u8,
+    pub chroma_format_idc: u8,
+}
+
+impl PicFormat {
+    /// Standard 8-bit 4:2:0 (`videoFormatI420`).
+    pub const I420_8BIT: Self = Self {
+        bit_depth_luma: 8,
+        bit_depth_chroma: 8,
+        chroma_format_idc: 1,
+    };
+
+    /// Constructs a [`PicFormat`] from parsed SPS bit-depth and chroma metadata.
+    #[inline]
+    pub fn from_sps(sps: &SSps) -> Self {
+        Self {
+            bit_depth_luma: sps.uiBitDepthLuma.max(8),
+            bit_depth_chroma: sps.uiBitDepthChroma.max(8),
+            chroma_format_idc: sps.uiChromaFormatIdc,
+        }
+    }
+
+    /// Returns `true` when either luma or chroma requires `u16` (>8-bit) sample storage.
+    #[inline]
+    pub const fn is_high_bit_depth(self) -> bool {
+        self.bit_depth_luma > 8 || self.bit_depth_chroma > 8
+    }
+
+    /// Returns `true` for 4:0:0 monochrome (`chroma_format_idc == 0`).
+    #[inline]
+    pub const fn is_monochrome(self) -> bool {
+        self.chroma_format_idc == 0
+    }
+
+    /// Mid-scale neutral luma value (`1 << (bit_depth_luma - 1)`).
+    #[inline]
+    pub const fn neutral_luma(self) -> u16 {
+        1u16 << (self.bit_depth_luma - 1)
+    }
+
+    /// Mid-scale neutral chroma value (`1 << (bit_depth_chroma - 1)`).
+    #[inline]
+    pub const fn neutral_chroma(self) -> u16 {
+        1u16 << (self.bit_depth_chroma - 1)
+    }
+}
+
+/// Read-only full-plane band view dispatched by storage bit depth.
+pub enum PicPlaneBands<'a> {
+    Bit8([PlaneBand<'a>; 3]),
+    Bit16([PlaneBand16<'a>; 3]),
+}
+
+/// Mutable unpublished-tail plane band view dispatched by storage bit depth.
+pub enum PicPlanesMut<'a> {
+    Bit8([PlaneBandMut<'a>; 3]),
+    Bit16([PlaneBandMut16<'a>; 3]),
+}
+
+impl PicPlanesMut<'_> {
+    /// Returns `true` when luma storage is empty (e.g., `parse_only` mode).
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        match self {
+            Self::Bit8(p) => p[0].is_empty(),
+            Self::Bit16(p) => p[0].is_empty(),
+        }
+    }
+}
 
 /// Immutable geometry of one padded Y, U, or V sample plane.
 #[derive(Debug, Clone, Copy)]
@@ -79,7 +159,7 @@ pub struct PlaneGeom {
 
 impl PlaneGeom {
     #[inline]
-    fn empty(row_px: usize) -> (Self, PlaneSpecInit<u8>) {
+    fn empty<P: Copy>(row_px: usize, fill: P) -> (Self, PlaneSpecInit<P>) {
         (
             Self {
                 stride: 0,
@@ -95,19 +175,20 @@ impl PlaneGeom {
                     top_margin: 0,
                     elems_per_row: 0,
                 },
-                fill: 128u8,
+                fill,
             },
         )
     }
 
-    fn try_spec(
+    fn try_spec<P: Copy>(
         width: usize,
         height: usize,
         pad: usize,
         stride: usize,
         rows: usize,
         row_px: usize,
-    ) -> Option<(Self, PlaneSpecInit<u8>)> {
+        fill: P,
+    ) -> Option<(Self, PlaneSpecInit<P>)> {
         assert!(stride >= width + 2 * pad && stride <= u32::MAX as usize);
         assert!(rows >= height + 2 * pad);
         let len = rows.checked_mul(stride)?;
@@ -124,23 +205,70 @@ impl PlaneGeom {
                 pad,
                 row_px,
             },
-            PlaneSpecInit {
-                len,
-                layout,
-                fill: 128u8,
-            },
+            PlaneSpecInit { len, layout, fill },
         ))
     }
 }
 
-/// Immutable per-picture geometry and frame identifier stored in [`ProgressivePic`].
+/// Immutable per-picture geometry, pixel format, and frame identifier stored in [`ProgressivePic`].
 #[derive(Debug)]
 pub struct PicHeader {
     frame_id: u64,
     width_px: i32,
     height_px: i32,
     mb_dims: MbDims,
+    format: PicFormat,
+    has_planes: bool,
     planes: [PlaneGeom; 3],
+}
+
+impl PicHeader {
+    #[inline]
+    pub fn frame_id(&self) -> u64 {
+        self.frame_id
+    }
+
+    #[inline]
+    pub fn width_px(&self) -> i32 {
+        self.width_px
+    }
+
+    #[inline]
+    pub fn height_px(&self) -> i32 {
+        self.height_px
+    }
+
+    #[inline]
+    pub fn mb_dims(&self) -> MbDims {
+        self.mb_dims
+    }
+
+    #[inline]
+    pub fn format(&self) -> PicFormat {
+        self.format
+    }
+
+    #[inline]
+    pub fn has_planes(&self) -> bool {
+        self.has_planes
+    }
+
+    /// Sample stride (elements per row, NOT bytes) for `plane`.
+    #[inline]
+    pub fn linesize(&self, plane: usize) -> i32 {
+        self.planes[plane].stride as i32
+    }
+
+    #[inline]
+    pub fn origin(&self, plane: usize) -> usize {
+        self.planes[plane].origin
+    }
+
+    #[inline]
+    pub fn plane_dims(&self, plane: usize) -> (usize, usize) {
+        let p = &self.planes[plane];
+        (p.width, p.height)
+    }
 }
 
 #[inline(always)]
@@ -176,6 +304,45 @@ fn planes_to_bands_mut<'a>(
         plane_to_band_mut(&geoms[0], t0),
         plane_to_band_mut(&geoms[1], t1),
         plane_to_band_mut(&geoms[2], t2),
+    ]
+}
+
+#[inline(always)]
+fn plane_to_band16<'a>(g: &PlaneGeom, slice: &'a [u16]) -> PlaneBand16<'a> {
+    PlaneBand16::from_raw_parts(slice, g.stride, g.origin as isize)
+}
+
+#[inline(always)]
+fn planes_to_bands16<'a>(geoms: &[PlaneGeom; 3], slices: [&'a [u16]; 3]) -> [PlaneBand16<'a>; 3] {
+    [
+        plane_to_band16(&geoms[0], slices[0]),
+        plane_to_band16(&geoms[1], slices[1]),
+        plane_to_band16(&geoms[2], slices[2]),
+    ]
+}
+
+#[inline(always)]
+fn plane_to_band_mut16<'a>(
+    g: &PlaneGeom,
+    (start, slice): (usize, &'a mut [u16]),
+) -> PlaneBandMut16<'a> {
+    if slice.is_empty() {
+        PlaneBandMut16::empty()
+    } else {
+        PlaneBandMut16::from_raw_parts(slice, g.stride, g.origin as isize - start as isize)
+    }
+}
+
+#[inline(always)]
+fn planes_to_bands_mut16<'a>(
+    geoms: &[PlaneGeom; 3],
+    tails: [(usize, &'a mut [u16]); 3],
+) -> [PlaneBandMut16<'a>; 3] {
+    let [t0, t1, t2] = tails;
+    [
+        plane_to_band_mut16(&geoms[0], t0),
+        plane_to_band_mut16(&geoms[1], t1),
+        plane_to_band_mut16(&geoms[2], t2),
     ]
 }
 
@@ -277,19 +444,72 @@ impl<'a> ColocMetaCache<'a> {
     }
 }
 
-/// Shared picture buffer supporting safe concurrent row-by-row publication.
-pub type ProgressivePic = RowSplit<u8, u32, MvRow, RefRow, PicHeader>;
+type Split8 = RowSplit<u8, u32, MvRow, RefRow, PicHeader>;
+type Split16 = RowSplit<u16, u32, MvRow, RefRow, PicHeader>;
+
+fn build_plane_specs<P: Copy>(
+    width_px: i32,
+    height_px: i32,
+    luma_stride: usize,
+    luma_rows: usize,
+    parse_only: bool,
+    fill_luma: P,
+    fill_chroma: P,
+) -> Option<([PlaneGeom; 3], [PlaneSpecInit<P>; 3])> {
+    if parse_only {
+        let (g0, s0) = PlaneGeom::empty(ROW_PX_LUMA, fill_luma);
+        let (g1, s1) = PlaneGeom::empty(ROW_PX_CHROMA, fill_chroma);
+        return Some(([g0, g1, g1], [s0, s1, s1]));
+    }
+    let chroma_stride = luma_stride >> 1;
+    let chroma_rows = luma_rows >> 1;
+    let w = width_px as usize;
+    let h = height_px as usize;
+    // Cb and Cr share identical stride and origin; `YuvPlaneBands::from_bands` relies on this invariant.
+    let (g0, s0) =
+        PlaneGeom::try_spec(w, h, PAD_LUMA, luma_stride, luma_rows, ROW_PX_LUMA, fill_luma)?;
+    let (g1, s1) = PlaneGeom::try_spec(
+        w >> 1,
+        h >> 1,
+        PAD_CHROMA,
+        chroma_stride,
+        chroma_rows,
+        ROW_PX_CHROMA,
+        fill_chroma,
+    )?;
+    Some(([g0, g1, g1], [s0, s1, s1]))
+}
+
+/// Shared picture buffer supporting safe concurrent row-by-row publication for
+/// both 8-bit (`u8`) and high-bit-depth (`u16`) pixel storage.
+#[derive(Debug)]
+pub enum ProgressivePic {
+    Bit8(Arc<Split8>),
+    Bit16(Arc<Split16>),
+}
 
 impl ProgressivePic {
-    /// Allocates a new pooled progressive picture aligned like `alloc_picture`.
+    /// Allocates a new pooled 8-bit progressive picture aligned like `alloc_picture`.
     #[cfg(test)]
-    pub fn try_new(width_px: i32, height_px: i32) -> Option<Arc<Self>> {
+    pub fn try_new(width_px: i32, height_px: i32) -> Option<Self> {
         Self::try_new_with_mode(width_px, height_px, false)
     }
 
-    /// Allocates a new pooled progressive picture, omitting pixel sample storage
+    /// Allocates a new pooled 8-bit progressive picture, omitting pixel sample storage
     /// when `parse_only` is `true` while keeping macroblock metadata arrays intact.
-    pub fn try_new_with_mode(width_px: i32, height_px: i32, parse_only: bool) -> Option<Arc<Self>> {
+    #[cfg(test)]
+    pub fn try_new_with_mode(width_px: i32, height_px: i32, parse_only: bool) -> Option<Self> {
+        Self::try_new_with_format(width_px, height_px, parse_only, PicFormat::I420_8BIT)
+    }
+
+    /// Allocates a new pooled progressive picture with the specified [`PicFormat`],
+    /// choosing `u8` (`Bit8`) storage for 8-bit and `u16` (`Bit16`) storage for >8-bit.
+    pub fn try_new_with_format(
+        width_px: i32,
+        height_px: i32,
+        parse_only: bool,
+        format: PicFormat,
+    ) -> Option<Self> {
         if width_px <= 0
             || height_px <= 0
             || width_px % 16 != 0
@@ -307,112 +527,155 @@ impl ProgressivePic {
             height_px + (PADDING_LENGTH << 1),
             PICTURE_RESOLUTION_ALIGNMENT,
         );
-        // Match C++ `AllocPicture`'s `i32` `iLumaSize` limit so adversarial
+        // Match C++ `AllocPicture`'s `i32` byte-size limit so adversarial
         // `MAX_MB_SIZE x MAX_MB_SIZE` SPS dimensions fail immediately without
         // attempting multi-hundred-GB allocations on high-overcommit hosts.
-        luma_stride_i32.checked_mul(luma_rows_i32)?;
+        let bytes_per_sample = if format.is_high_bit_depth() { 2i32 } else { 1i32 };
+        luma_stride_i32
+            .checked_mul(luma_rows_i32)?
+            .checked_mul(bytes_per_sample)?;
         let mb_w = (width_px as usize) >> 4;
         let mb_h = (height_px as usize) >> 4;
         let mb_dims = MbDims::new(mb_w, mb_h);
+        let luma_stride = luma_stride_i32 as usize;
+        let luma_rows = luma_rows_i32 as usize;
 
-        let ((g0, s0), (g1, s1), (g2, s2)) = if parse_only {
-            let chroma = PlaneGeom::empty(ROW_PX_CHROMA);
-            (PlaneGeom::empty(ROW_PX_LUMA), chroma, chroma)
-        } else {
-            let luma_stride = luma_stride_i32 as usize;
-            let luma_rows = luma_rows_i32 as usize;
-            let chroma_stride = luma_stride >> 1;
-            let chroma_rows = luma_rows >> 1;
-            let w = width_px as usize;
-            let h = height_px as usize;
-            // Cb and Cr share identical stride and origin; `YuvPlaneBands::from_bands` relies on this invariant.
-            let chroma = PlaneGeom::try_spec(
-                w >> 1,
-                h >> 1,
-                PAD_CHROMA,
-                chroma_stride,
-                chroma_rows,
-                ROW_PX_CHROMA,
+        if format.is_high_bit_depth() {
+            let (planes, specs) = build_plane_specs::<u16>(
+                width_px,
+                height_px,
+                luma_stride,
+                luma_rows,
+                parse_only,
+                format.neutral_luma(),
+                format.neutral_chroma(),
             )?;
-
-            (
-                PlaneGeom::try_spec(w, h, PAD_LUMA, luma_stride, luma_rows, ROW_PX_LUMA)?,
-                chroma,
-                chroma,
+            let header = PicHeader {
+                frame_id: 0,
+                width_px,
+                height_px,
+                mb_dims,
+                format,
+                has_planes: !parse_only,
+                planes,
+            };
+            RowSplit::try_new_split(
+                mb_h,
+                mb_w,
+                header,
+                specs,
+                0u32,
+                [[0i16; MV_A]; MB_BLOCK4x4_NUM],
+                [0i8; MB_BLOCK4x4_NUM],
             )
-        };
-
-        let header = PicHeader {
-            frame_id: 0,
-            width_px,
-            height_px,
-            mb_dims,
-            planes: [g0, g1, g2],
-        };
-
-        RowSplit::try_new_split(
-            mb_h,
-            mb_w,
-            header,
-            [s0, s1, s2],
-            0u32,
-            [[0i16; MV_A]; MB_BLOCK4x4_NUM],
-            [0i8; MB_BLOCK4x4_NUM],
-        )
+            .map(Self::Bit16)
+        } else {
+            let (planes, specs) = build_plane_specs::<u8>(
+                width_px,
+                height_px,
+                luma_stride,
+                luma_rows,
+                parse_only,
+                format.neutral_luma() as u8,
+                format.neutral_chroma() as u8,
+            )?;
+            let header = PicHeader {
+                frame_id: 0,
+                width_px,
+                height_px,
+                mb_dims,
+                format,
+                has_planes: !parse_only,
+                planes,
+            };
+            RowSplit::try_new_split(
+                mb_h,
+                mb_w,
+                header,
+                specs,
+                0u32,
+                [[0i16; MV_A]; MB_BLOCK4x4_NUM],
+                [0i8; MB_BLOCK4x4_NUM],
+            )
+            .map(Self::Bit8)
+        }
     }
 
-    /// Reinitializes a pooled `Arc<ProgressivePic>` for a new frame when
-    /// `slot` has no external readers (`Arc::get_mut`), returning the unique
+    /// Reinitializes a pooled [`ProgressivePic`] for a new frame when `slot`
+    /// has no external readers (`Arc::get_mut`), returning the unique
     /// [`PicWriter`] paired with a clonable [`PicReader`].
-    pub fn open(
-        slot: &mut Arc<Self>,
-        frame_id: u64,
-        inline: bool,
-    ) -> Option<(PicWriter, PicReader)> {
-        let (writer, reader) = RowSplit::open_split(slot, |h| h.frame_id = frame_id, inline)?;
-        Some((PicWriter { inner: writer }, PicReader { inner: reader }))
+    pub fn open(slot: &mut Self, frame_id: u64, inline: bool) -> Option<(PicWriter, PicReader)> {
+        match slot {
+            Self::Bit8(arc) => {
+                let (writer, reader) =
+                    RowSplit::open_split(arc, |h| h.frame_id = frame_id, inline)?;
+                Some((
+                    PicWriter {
+                        inner: PicWriterInner::Bit8(writer),
+                    },
+                    PicReader {
+                        inner: PicReaderInner::Bit8(reader),
+                    },
+                ))
+            }
+            Self::Bit16(arc) => {
+                let (writer, reader) =
+                    RowSplit::open_split(arc, |h| h.frame_id = frame_id, inline)?;
+                Some((
+                    PicWriter {
+                        inner: PicWriterInner::Bit16(writer),
+                    },
+                    PicReader {
+                        inner: PicReaderInner::Bit16(reader),
+                    },
+                ))
+            }
+        }
     }
 
     #[inline]
-    pub fn frame_id(&self) -> u64 {
-        self.header().frame_id
+    pub fn strong_count(&self) -> usize {
+        match self {
+            Self::Bit8(arc) => Arc::strong_count(arc),
+            Self::Bit16(arc) => Arc::strong_count(arc),
+        }
     }
 
+    #[cfg(test)]
     #[inline]
-    pub fn width_px(&self) -> i32 {
-        self.header().width_px
+    pub fn header(&self) -> &PicHeader {
+        match self {
+            Self::Bit8(arc) => arc.header(),
+            Self::Bit16(arc) => arc.header(),
+        }
     }
 
-    #[inline]
-    pub fn height_px(&self) -> i32 {
-        self.header().height_px
-    }
-
-    #[inline]
-    pub fn mb_dims(&self) -> MbDims {
-        self.header().mb_dims
-    }
-
+    #[cfg(test)]
     #[inline]
     pub fn has_planes(&self) -> bool {
-        self.has_plane(0)
+        self.header().has_planes()
     }
 
+    #[cfg(test)]
     #[inline]
     pub fn linesize(&self, plane: usize) -> i32 {
-        self.header().planes[plane].stride as i32
+        self.header().linesize(plane)
     }
 
+    #[cfg(test)]
     #[inline]
-    pub fn origin(&self, plane: usize) -> usize {
-        self.header().planes[plane].origin
+    pub(crate) fn plane_split_elem(&self, plane: usize, rows: usize) -> usize {
+        match self {
+            Self::Bit8(arc) => arc.plane_split_elem(plane, rows),
+            Self::Bit16(arc) => arc.plane_split_elem(plane, rows),
+        }
     }
+}
 
-    #[inline]
-    pub fn plane_dims(&self, plane: usize) -> (usize, usize) {
-        let p = &self.header().planes[plane];
-        (p.width, p.height)
-    }
+#[derive(Debug)]
+enum PicWriterInner {
+    Bit8(RowSplitWriter<u8, u32, MvRow, RefRow, PicHeader>),
+    Bit16(RowSplitWriter<u16, u32, MvRow, RefRow, PicHeader>),
 }
 
 /// Exclusive single-writer handle owning the unpublished tail of one
@@ -423,30 +686,59 @@ impl ProgressivePic {
 /// [`RefFailed`].
 #[derive(Debug)]
 pub struct PicWriter {
-    inner: RowSplitWriter<u8, u32, MvRow, RefRow, PicHeader>,
+    inner: PicWriterInner,
 }
 
 impl PicWriter {
     #[inline]
-    pub fn pic(&self) -> &ProgressivePic {
-        self.inner.split()
+    pub fn pic(&self) -> &PicHeader {
+        match &self.inner {
+            PicWriterInner::Bit8(w) => w.split().header(),
+            PicWriterInner::Bit16(w) => w.split().header(),
+        }
     }
 
     #[inline]
     pub fn published_rows(&self) -> usize {
-        self.inner.published_rows()
+        match &self.inner {
+            PicWriterInner::Bit8(w) => w.published_rows(),
+            PicWriterInner::Bit16(w) => w.published_rows(),
+        }
     }
 
-    /// Returns mutable bands covering unpublished tail rows `[published_rows ..
-    /// mb_height)`.
+    /// Returns mutable 8-bit bands covering unpublished tail rows
+    /// `[published_rows .. mb_height)`.
     ///
-    /// When `published_rows == 0`, the tail starts at byte 0 (`y = -pad`), allowing
-    /// top border expansion (`expand_mb_row` for `mb_y == 0`).
+    /// Panics if called on a `Bit16` picture; callers handling both bit depths
+    /// should use [`Self::tail_planes_mut_any`].
+    #[cfg(test)]
     #[inline]
     pub fn tail_planes_mut(&mut self) -> [PlaneBandMut<'_>; 3] {
-        let geoms = self.pic().header().planes;
-        let tails = self.inner.tail_planes_mut();
-        planes_to_bands_mut(&geoms, tails)
+        match &mut self.inner {
+            PicWriterInner::Bit8(w) => {
+                let geoms = w.split().header().planes;
+                planes_to_bands_mut(&geoms, w.tail_planes_mut())
+            }
+            PicWriterInner::Bit16(_) => {
+                unreachable!("tail_planes_mut called on high-bit-depth picture")
+            }
+        }
+    }
+
+    /// Returns mutable bands covering unpublished tail rows for either 8-bit
+    /// or >8-bit storage.
+    #[inline]
+    pub fn tail_planes_mut_any(&mut self) -> PicPlanesMut<'_> {
+        match &mut self.inner {
+            PicWriterInner::Bit8(w) => {
+                let geoms = w.split().header().planes;
+                PicPlanesMut::Bit8(planes_to_bands_mut(&geoms, w.tail_planes_mut()))
+            }
+            PicWriterInner::Bit16(w) => {
+                let geoms = w.split().header().planes;
+                PicPlanesMut::Bit16(planes_to_bands_mut16(&geoms, w.tail_planes_mut()))
+            }
+        }
     }
 
     /// Exposes read-only whole-frame macroblock metadata (`[0 .. total_mbs)`)
@@ -454,48 +746,107 @@ impl PicWriter {
     /// error-concealment availability scanning).
     #[inline]
     pub fn all_mb_meta(&self) -> MbMetaRef<'_> {
-        meta_to_ref(self.inner.all_meta())
+        match &self.inner {
+            PicWriterInner::Bit8(w) => meta_to_ref(w.all_meta()),
+            PicWriterInner::Bit16(w) => meta_to_ref(w.all_meta()),
+        }
     }
 
-    /// Simultaneously returns mutable plane tail bands over
+    /// Simultaneously returns mutable 8-bit plane tail bands over
     /// `[published_rows .. mb_height)` and read-only whole-frame macroblock
-    /// metadata over `[0 .. total_mbs)` for in-flight deblocking on [`PicWriter`].
+    /// metadata over `[0 .. total_mbs)` for 8-bit decoding / deblocking.
     #[inline]
     pub fn tail_planes_and_all_mb_meta(&mut self) -> ([PlaneBandMut<'_>; 3], MbMetaRef<'_>) {
-        let geoms = self.pic().header().planes;
-        let (planes, meta) = self.inner.tail_planes_and_all_meta();
-        (planes_to_bands_mut(&geoms, planes), meta_to_ref(meta))
+        match &mut self.inner {
+            PicWriterInner::Bit8(w) => {
+                let geoms = w.split().header().planes;
+                let (planes, meta) = w.tail_planes_and_all_meta();
+                (planes_to_bands_mut(&geoms, planes), meta_to_ref(meta))
+            }
+            PicWriterInner::Bit16(_) => {
+                unreachable!("tail_planes_and_all_mb_meta called on high-bit-depth picture")
+            }
+        }
+    }
+
+    /// Simultaneously returns mutable 16-bit plane tail bands over
+    /// `[published_rows .. mb_height)` and read-only whole-frame macroblock
+    /// metadata over `[0 .. total_mbs)` for >8-bit decoding.
+    #[inline]
+    pub fn tail_planes_and_all_mb_meta_u16(&mut self) -> ([PlaneBandMut16<'_>; 3], MbMetaRef<'_>) {
+        match &mut self.inner {
+            PicWriterInner::Bit16(w) => {
+                let geoms = w.split().header().planes;
+                let (planes, meta) = w.tail_planes_and_all_meta();
+                (planes_to_bands_mut16(&geoms, planes), meta_to_ref(meta))
+            }
+            PicWriterInner::Bit8(_) => {
+                unreachable!("tail_planes_and_all_mb_meta_u16 called on 8-bit picture")
+            }
+        }
+    }
+
+    /// Simultaneously returns mutable plane tail bands (8-bit or 16-bit) and
+    /// read-only whole-frame macroblock metadata.
+    #[inline]
+    pub fn tail_planes_and_all_mb_meta_any(&mut self) -> (PicPlanesMut<'_>, MbMetaRef<'_>) {
+        match &mut self.inner {
+            PicWriterInner::Bit8(w) => {
+                let geoms = w.split().header().planes;
+                let (planes, meta) = w.tail_planes_and_all_meta();
+                (
+                    PicPlanesMut::Bit8(planes_to_bands_mut(&geoms, planes)),
+                    meta_to_ref(meta),
+                )
+            }
+            PicWriterInner::Bit16(w) => {
+                let geoms = w.split().header().planes;
+                let (planes, meta) = w.tail_planes_and_all_meta();
+                (
+                    PicPlanesMut::Bit16(planes_to_bands_mut16(&geoms, planes)),
+                    meta_to_ref(meta),
+                )
+            }
+        }
     }
 
     /// Permanently publishes rows `[0 .. new_p)` to consumers.
-    ///
-    /// Advances each underlying `FrontierBuf` frontier (`Release`); when
-    /// `inline == true`, skips cross-thread `RowProgress` waking and publishes
-    /// completion once in [`PicWriter::finish`].
     #[inline]
     pub fn publish_up_to(&mut self, new_p: usize) {
-        self.inner.publish_up_to(new_p);
+        match &mut self.inner {
+            PicWriterInner::Bit8(w) => w.publish_up_to(new_p),
+            PicWriterInner::Bit16(w) => w.publish_up_to(new_p),
+        }
     }
 
     /// Zero-copy read-only view of all macroblock types while no mutable tail
     /// borrow is active.
     #[inline(always)]
     pub fn mb_type_slice(&self) -> &[u32] {
-        self.inner.m0_slice()
+        match &self.inner {
+            PicWriterInner::Bit8(w) => w.m0_slice(),
+            PicWriterInner::Bit16(w) => w.m0_slice(),
+        }
     }
 
     /// Zero-copy read-only view of all motion vectors for `list` while no
     /// mutable tail borrow is active.
     #[inline(always)]
     pub fn mv_slice(&self, list: usize) -> &[MvRow] {
-        self.inner.m1_slice(list)
+        match &self.inner {
+            PicWriterInner::Bit8(w) => w.m1_slice(list),
+            PicWriterInner::Bit16(w) => w.m1_slice(list),
+        }
     }
 
     /// Zero-copy read-only view of all reference indices for `list` while no
     /// mutable tail borrow is active.
     #[inline(always)]
     pub fn ref_index_slice(&self, list: usize) -> &[RefRow] {
-        self.inner.m2_slice(list)
+        match &self.inner {
+            PicWriterInner::Bit8(w) => w.m2_slice(list),
+            PicWriterInner::Bit16(w) => w.m2_slice(list),
+        }
     }
 
     /// Reads macroblock type at `mb_xy` across the whole frame while no mutable
@@ -523,37 +874,53 @@ impl PicWriter {
     /// [`ProgressivePic`].
     #[inline]
     pub fn same_pic(&self, reader: &PicReader) -> bool {
-        self.inner.same_split(&reader.inner)
+        match (&self.inner, &reader.inner) {
+            (PicWriterInner::Bit8(w), PicReaderInner::Bit8(r)) => w.same_split(r),
+            (PicWriterInner::Bit16(w), PicReaderInner::Bit16(r)) => w.same_split(r),
+            _ => false,
+        }
     }
 
     /// Mutates macroblock type at unpublished raster index `mb_xy`.
     #[inline(always)]
     #[track_caller]
     pub fn mb_type_mut(&mut self, mb_xy: usize) -> &mut u32 {
-        self.inner.m0_elem_mut(mb_xy)
+        match &mut self.inner {
+            PicWriterInner::Bit8(w) => w.m0_elem_mut(mb_xy),
+            PicWriterInner::Bit16(w) => w.m0_elem_mut(mb_xy),
+        }
     }
 
     /// Mutates motion vectors at unpublished raster index `mb_xy` for `list`.
     #[inline(always)]
     #[track_caller]
     pub fn mv_mut(&mut self, list: usize, mb_xy: usize) -> &mut MvRow {
-        self.inner.m1_elem_mut(list, mb_xy)
+        match &mut self.inner {
+            PicWriterInner::Bit8(w) => w.m1_elem_mut(list, mb_xy),
+            PicWriterInner::Bit16(w) => w.m1_elem_mut(list, mb_xy),
+        }
     }
 
     /// Mutates reference indices at unpublished raster index `mb_xy` for `list`.
     #[inline(always)]
     #[track_caller]
     pub fn ref_index_mut(&mut self, list: usize, mb_xy: usize) -> &mut RefRow {
-        self.inner.m2_elem_mut(list, mb_xy)
+        match &mut self.inner {
+            PicWriterInner::Bit8(w) => w.m2_elem_mut(list, mb_xy),
+            PicWriterInner::Bit16(w) => w.m2_elem_mut(list, mb_xy),
+        }
     }
 
     /// Fills `mb_type` across the entire grid before any rows are published.
     pub fn fill_all_mb_type(&mut self, val: u32) {
-        self.inner.fill_all_m0(val);
+        match &mut self.inner {
+            PicWriterInner::Bit8(w) => w.fill_all_m0(val),
+            PicWriterInner::Bit16(w) => w.fill_all_m0(val),
+        }
     }
 
     /// Copies the active Y/U/V samples from a finalized `src` picture when
-    /// sample buffers exist and pixel dimensions match.
+    /// sample buffers exist and pixel dimensions + format match.
     pub fn copy_active_planes_from(&mut self, src: &PicReader) -> bool {
         let published = self.published_rows();
         assert!(
@@ -565,14 +932,12 @@ impl PicWriter {
             || !src.has_planes()
             || self.pic().width_px() != src.width_px()
             || self.pic().height_px() != src.height_px()
+            || self.pic().format() != src.pic().format()
         {
             return false;
         }
-        let Some(src_planes) = src.finalized_planes() else {
-            return false;
-        };
         let specs = {
-            let p = &self.pic().header().planes;
+            let p = &self.pic().planes;
             [
                 (
                     p[0].origin,
@@ -600,33 +965,112 @@ impl PicWriter {
                 ),
             ]
         };
-        let mut dst_bands = self.tail_planes_mut();
-        for (i, &(dst_origin, dst_stride, plane_w, plane_h, src_origin, src_stride)) in
-            specs.iter().enumerate()
-        {
-            let dst_buf = dst_bands[i].buf_mut();
-            let src_buf = src_planes[i];
-            if dst_stride == src_stride {
-                let len = dst_stride * plane_h;
-                if let (Some(d), Some(s)) = (
-                    dst_buf.get_mut(dst_origin..dst_origin + len),
-                    src_buf.get(src_origin..src_origin + len),
-                ) {
-                    d.copy_from_slice(s);
-                    continue;
+        match self.tail_planes_mut_any() {
+            PicPlanesMut::Bit8(mut dst_bands) => {
+                let Some(src_planes) = src.finalized_planes() else {
+                    return false;
+                };
+                for (i, &(dst_origin, dst_stride, plane_w, plane_h, src_origin, src_stride)) in
+                    specs.iter().enumerate()
+                {
+                    let dst_buf = dst_bands[i].buf_mut();
+                    let src_buf = src_planes[i];
+                    if dst_stride == src_stride {
+                        let len = dst_stride * plane_h;
+                        if let (Some(d), Some(s)) = (
+                            dst_buf.get_mut(dst_origin..dst_origin + len),
+                            src_buf.get(src_origin..src_origin + len),
+                        ) {
+                            d.copy_from_slice(s);
+                            continue;
+                        }
+                    }
+                    for y in 0..plane_h {
+                        let d_off = dst_origin + y * dst_stride;
+                        let s_off = src_origin + y * src_stride;
+                        dst_buf[d_off..d_off + plane_w]
+                            .copy_from_slice(&src_buf[s_off..s_off + plane_w]);
+                    }
                 }
+                true
             }
-            for y in 0..plane_h {
-                let d_off = dst_origin + y * dst_stride;
-                let s_off = src_origin + y * src_stride;
-                dst_buf[d_off..d_off + plane_w].copy_from_slice(&src_buf[s_off..s_off + plane_w]);
+            PicPlanesMut::Bit16(mut dst_bands) => {
+                let Some(src_planes) = src.finalized_planes_u16() else {
+                    return false;
+                };
+                for (i, &(dst_origin, dst_stride, plane_w, plane_h, src_origin, src_stride)) in
+                    specs.iter().enumerate()
+                {
+                    let dst_buf = dst_bands[i].buf_mut();
+                    let src_buf = src_planes[i];
+                    if dst_stride == src_stride {
+                        let len = dst_stride * plane_h;
+                        if let (Some(d), Some(s)) = (
+                            dst_buf.get_mut(dst_origin..dst_origin + len),
+                            src_buf.get(src_origin..src_origin + len),
+                        ) {
+                            d.copy_from_slice(s);
+                            continue;
+                        }
+                    }
+                    for y in 0..plane_h {
+                        let d_off = dst_origin + y * dst_stride;
+                        let s_off = src_origin + y * src_stride;
+                        dst_buf[d_off..d_off + plane_w]
+                            .copy_from_slice(&src_buf[s_off..s_off + plane_w]);
+                    }
+                }
+                true
             }
         }
-        true
     }
 
     /// Fills the active Y/U/V sample region `[origin .. origin + height * stride)`
-    /// with `val` across all non-empty planes before any rows are published.
+    /// with mid-scale neutral values (`1 << (bit_depth - 1)`) for this picture's
+    /// format before any rows are published.
+    pub fn fill_active_planes_neutral(&mut self) {
+        let published = self.published_rows();
+        assert!(
+            published == 0,
+            "fill_active_planes_neutral requires published_rows == 0 (was {published})"
+        );
+        if !self.pic().has_planes() {
+            return;
+        }
+        let fmt = self.pic().format();
+        let specs = {
+            let p = &self.pic().planes;
+            [
+                (p[0].origin, p[0].stride * p[0].height),
+                (p[1].origin, p[1].stride * p[1].height),
+                (p[2].origin, p[2].stride * p[2].height),
+            ]
+        };
+        let vals = [
+            fmt.neutral_luma(),
+            fmt.neutral_chroma(),
+            fmt.neutral_chroma(),
+        ];
+        match self.tail_planes_mut_any() {
+            PicPlanesMut::Bit8(mut dst_bands) => {
+                for (i, &(origin, len)) in specs.iter().enumerate() {
+                    if let Some(slice) = dst_bands[i].buf_mut().get_mut(origin..origin + len) {
+                        slice.fill(vals[i] as u8);
+                    }
+                }
+            }
+            PicPlanesMut::Bit16(mut dst_bands) => {
+                for (i, &(origin, len)) in specs.iter().enumerate() {
+                    if let Some(slice) = dst_bands[i].buf_mut().get_mut(origin..origin + len) {
+                        slice.fill(vals[i]);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Fills the active 8-bit Y/U/V sample region with `val` (test helper).
+    #[cfg(test)]
     pub fn fill_active_planes(&mut self, val: u8) {
         let published = self.published_rows();
         assert!(
@@ -637,7 +1081,7 @@ impl PicWriter {
             return;
         }
         let specs = {
-            let p = &self.pic().header().planes;
+            let p = &self.pic().planes;
             [
                 (p[0].origin, p[0].stride * p[0].height),
                 (p[1].origin, p[1].stride * p[1].height),
@@ -665,25 +1109,43 @@ impl PicWriter {
             return;
         }
         let specs = {
-            let p = &self.pic().header().planes;
+            let p = &self.pic().planes;
             [
                 (p[0].width, p[0].height, p[0].pad, p[0].row_px),
                 (p[1].width, p[1].height, p[1].pad, p[1].row_px),
                 (p[2].width, p[2].height, p[2].pad, p[2].row_px),
             ]
         };
-        let mut bands = self.tail_planes_mut();
-        for mb_y in 0..mb_h {
-            for (i, &(pic_w, pic_h, pad, row_px)) in specs.iter().enumerate() {
-                crate::common::expand_pic::expand_mb_row(
-                    &mut bands[i],
-                    mb_y,
-                    mb_h,
-                    pic_w,
-                    pic_h,
-                    pad,
-                    row_px,
-                );
+        match self.tail_planes_mut_any() {
+            PicPlanesMut::Bit8(mut bands) => {
+                for mb_y in 0..mb_h {
+                    for (i, &(pic_w, pic_h, pad, row_px)) in specs.iter().enumerate() {
+                        crate::common::expand_pic::expand_mb_row(
+                            &mut bands[i],
+                            mb_y,
+                            mb_h,
+                            pic_w,
+                            pic_h,
+                            pad,
+                            row_px,
+                        );
+                    }
+                }
+            }
+            PicPlanesMut::Bit16(mut bands) => {
+                for mb_y in 0..mb_h {
+                    for (i, &(pic_w, pic_h, pad, row_px)) in specs.iter().enumerate() {
+                        crate::decoder::high_bit_depth::expand_mb_row_u16(
+                            &mut bands[i],
+                            mb_y,
+                            mb_h,
+                            pic_w,
+                            pic_h,
+                            pad,
+                            row_px,
+                        );
+                    }
+                }
             }
         }
     }
@@ -692,27 +1154,42 @@ impl PicWriter {
     /// waiting readers with [`RefFailed`].
     #[inline]
     pub fn abort(self) {
-        self.inner.abort();
+        match self.inner {
+            PicWriterInner::Bit8(w) => w.abort(),
+            PicWriterInner::Bit16(w) => w.abort(),
+        }
     }
 
     /// Marks the entire picture finalized and notifies waiting consumers.
     #[inline]
     pub fn finish(self) {
-        self.inner.finish();
+        match self.inner {
+            PicWriterInner::Bit8(w) => w.finish(),
+            PicWriterInner::Bit16(w) => w.finish(),
+        }
     }
+}
+
+#[derive(Clone, Debug)]
+enum PicReaderInner {
+    Bit8(RowSplitReader<u8, u32, MvRow, RefRow, PicHeader>),
+    Bit16(RowSplitReader<u16, u32, MvRow, RefRow, PicHeader>),
 }
 
 /// Clonable whole-picture reader handle held by the frontend, DPB metadata,
 /// reorder queue, and `last_output`.
 #[derive(Clone, Debug)]
 pub struct PicReader {
-    inner: RowSplitReader<u8, u32, MvRow, RefRow, PicHeader>,
+    inner: PicReaderInner,
 }
 
 impl PicReader {
     #[inline]
-    pub fn pic(&self) -> &ProgressivePic {
-        self.inner.split()
+    pub fn pic(&self) -> &PicHeader {
+        match &self.inner {
+            PicReaderInner::Bit8(r) => r.split().header(),
+            PicReaderInner::Bit16(r) => r.split().header(),
+        }
     }
 
     #[inline]
@@ -747,23 +1224,36 @@ impl PicReader {
 
     #[inline]
     pub fn same_pic(&self, other: &Self) -> bool {
-        self.inner.same_split(&other.inner)
+        match (&self.inner, &other.inner) {
+            (PicReaderInner::Bit8(a), PicReaderInner::Bit8(b)) => a.same_split(b),
+            (PicReaderInner::Bit16(a), PicReaderInner::Bit16(b)) => a.same_split(b),
+            _ => false,
+        }
     }
 
     #[cfg(test)]
     #[inline]
     pub fn is_finalized(&self) -> bool {
-        self.inner.is_finalized()
+        match &self.inner {
+            PicReaderInner::Bit8(r) => r.is_finalized(),
+            PicReaderInner::Bit16(r) => r.is_finalized(),
+        }
     }
 
     #[inline]
     pub fn is_failed(&self) -> bool {
-        self.inner.is_failed()
+        match &self.inner {
+            PicReaderInner::Bit8(r) => r.is_failed(),
+            PicReaderInner::Bit16(r) => r.is_failed(),
+        }
     }
 
     /// Blocks until the owning writer finishes cleanly or fails.
     pub fn wait_complete(&self) -> Result<(), RefFailed> {
-        self.inner.wait_complete()
+        match &self.inner {
+            PicReaderInner::Bit8(r) => r.wait_complete(),
+            PicReaderInner::Bit16(r) => r.wait_complete(),
+        }
     }
 
     /// Mints a per-job [`JobRefReader`] whose thread-local row and
@@ -771,52 +1261,97 @@ impl PicReader {
     /// or `0` otherwise.
     #[inline]
     pub fn to_job_reader(&self) -> JobRefReader {
-        JobRefReader {
-            inner: self.inner.to_job_reader(),
+        match &self.inner {
+            PicReaderInner::Bit8(r) => JobRefReader {
+                inner: JobRefReaderInner::Bit8(r.to_job_reader()),
+            },
+            PicReaderInner::Bit16(r) => JobRefReader {
+                inner: JobRefReaderInner::Bit16(r.to_job_reader()),
+            },
         }
     }
 
-    /// Returns read-only full-buffer plane slices once the picture is finalized.
+    /// Returns read-only 8-bit full-buffer plane slices once finalized, or
+    /// `None` if not finalized or if stored as `Bit16`.
     #[inline]
     pub fn finalized_planes(&self) -> Option<[&[u8]; 3]> {
-        self.inner.finalized_planes()
+        match &self.inner {
+            PicReaderInner::Bit8(r) => r.finalized_planes(),
+            PicReaderInner::Bit16(_) => None,
+        }
     }
 
-    /// Returns read-only full-plane [`PlaneBand`]s once finalized.
+    /// Returns read-only 16-bit full-buffer plane slices once finalized, or
+    /// `None` if not finalized or if stored as `Bit8`.
     #[inline]
-    pub fn finalized_plane_bands(&self) -> Option<[PlaneBand<'_>; 3]> {
-        let geoms = &self.pic().header().planes;
-        let slices = self.inner.finalized_planes()?;
-        Some(planes_to_bands(geoms, slices))
+    pub fn finalized_planes_u16(&self) -> Option<[&[u16]; 3]> {
+        match &self.inner {
+            PicReaderInner::Bit16(r) => r.finalized_planes(),
+            PicReaderInner::Bit8(_) => None,
+        }
+    }
+
+    /// Returns read-only full-plane bands (8-bit or 16-bit) once finalized.
+    #[inline]
+    pub fn finalized_plane_bands_any(&self) -> Option<PicPlaneBands<'_>> {
+        match &self.inner {
+            PicReaderInner::Bit8(r) => {
+                let geoms = &r.split().header().planes;
+                let slices = r.finalized_planes()?;
+                Some(PicPlaneBands::Bit8(planes_to_bands(geoms, slices)))
+            }
+            PicReaderInner::Bit16(r) => {
+                let geoms = &r.split().header().planes;
+                let slices = r.finalized_planes()?;
+                Some(PicPlaneBands::Bit16(planes_to_bands16(geoms, slices)))
+            }
+        }
     }
 
     /// Returns full-frame macroblock metadata once finalized.
     #[cfg(test)]
     #[inline]
     pub fn finalized_mb_meta(&self) -> Option<MbMetaRef<'_>> {
-        Some(meta_to_ref(self.inner.finalized_meta()?))
+        match &self.inner {
+            PicReaderInner::Bit8(r) => Some(meta_to_ref(r.finalized_meta()?)),
+            PicReaderInner::Bit16(r) => Some(meta_to_ref(r.finalized_meta()?)),
+        }
     }
 
     /// Returns a read-only raw pointer to logical `(0, 0)` of `plane` once
-    /// finalized, without creating a `&mut [u8]` borrow.
-    ///
-    /// Callers must treat the pointed-to plane bytes as read-only; mutating them
-    /// is UB and races with worker threads reading finalized DPB references.
+    /// finalized, without creating a `&mut` borrow.
     #[cfg(test)]
     #[inline]
     pub fn finalized_origin_ptr(&self, plane: usize) -> Option<*const u8> {
         if plane >= 3 {
             return None;
         }
-        let slices = self.inner.finalized_planes()?;
-        let s = slices[plane];
-        if s.is_empty() {
-            return None;
+        let origin = self.pic().planes[plane].origin;
+        match &self.inner {
+            PicReaderInner::Bit8(r) => {
+                let s = r.finalized_planes()?[plane];
+                if s.is_empty() {
+                    return None;
+                }
+                debug_assert!(origin < s.len());
+                Some(s[origin..].as_ptr())
+            }
+            PicReaderInner::Bit16(r) => {
+                let s = r.finalized_planes()?[plane];
+                if s.is_empty() {
+                    return None;
+                }
+                debug_assert!(origin < s.len());
+                Some(s[origin..].as_ptr().cast::<u8>())
+            }
         }
-        let origin = self.pic().header().planes[plane].origin;
-        debug_assert!(origin < s.len());
-        Some(s[origin..].as_ptr())
     }
+}
+
+#[derive(Debug)]
+enum JobRefReaderInner {
+    Bit8(RowSplitJobReader<u8, u32, MvRow, RefRow, PicHeader>),
+    Bit16(RowSplitJobReader<u16, u32, MvRow, RefRow, PicHeader>),
 }
 
 /// Per-job consumer reader holding an unforgeable module-private cache of
@@ -826,13 +1361,16 @@ impl PicReader {
 /// thread and stay thread-local while decoding.
 #[derive(Debug)]
 pub struct JobRefReader {
-    inner: RowSplitJobReader<u8, u32, MvRow, RefRow, PicHeader>,
+    inner: JobRefReaderInner,
 }
 
 impl JobRefReader {
     #[inline]
-    pub fn pic(&self) -> &ProgressivePic {
-        self.inner.split()
+    pub fn pic(&self) -> &PicHeader {
+        match &self.inner {
+            JobRefReaderInner::Bit8(r) => r.split().header(),
+            JobRefReaderInner::Bit16(r) => r.split().header(),
+        }
     }
 
     #[inline]
@@ -842,42 +1380,87 @@ impl JobRefReader {
 
     #[inline(always)]
     pub fn is_cached_complete(&self) -> bool {
-        self.inner.is_cached_complete()
+        match &self.inner {
+            JobRefReaderInner::Bit8(r) => r.is_cached_complete(),
+            JobRefReaderInner::Bit16(r) => r.is_cached_complete(),
+        }
     }
 
     /// Non-blocking readiness poll for `needed_rows` published sample rows.
     #[inline(always)]
     pub fn try_ensure_rows(&self, needed_rows: usize) -> Result<bool, RefFailed> {
-        self.inner.try_ensure_rows(needed_rows)
+        match &self.inner {
+            JobRefReaderInner::Bit8(r) => r.try_ensure_rows(needed_rows),
+            JobRefReaderInner::Bit16(r) => r.try_ensure_rows(needed_rows),
+        }
     }
 
-    /// Full-plane band view once all rows have been confirmed published (zero
-    /// atomics once per-plane `FrontierCache`s are populated).
+    /// Full-plane 8-bit band view once all rows have been confirmed published.
     #[inline(always)]
     pub fn cached_full_plane_bands(&self) -> Option<[PlaneBand<'_>; 3]> {
-        let geoms = &self.pic().header().planes;
-        let slices = self.inner.cached_full_planes()?;
-        Some(planes_to_bands(geoms, slices))
+        match &self.inner {
+            JobRefReaderInner::Bit8(r) => {
+                let geoms = &r.split().header().planes;
+                let slices = r.cached_full_planes()?;
+                Some(planes_to_bands(geoms, slices))
+            }
+            JobRefReaderInner::Bit16(_) => None,
+        }
     }
 
-    /// Waits for `needed_rows` and returns `(ready_rows, [PlaneBand; 3])` covering
-    /// `[0 .. ready_rows)` (`ready_rows == mb_height` means the full plane
-    /// including bottom padding is published).
+    /// Waits for `needed_rows` on an 8-bit reference picture.
     #[inline(always)]
     pub fn wait_and_planes(
         &self,
         needed_rows: usize,
     ) -> Result<(usize, [PlaneBand<'_>; 3]), RefFailed> {
-        let geoms = &self.pic().header().planes;
-        let (ready, slices) = self.inner.wait_planes(needed_rows)?;
-        Ok((ready, planes_to_bands(geoms, slices)))
+        match &self.inner {
+            JobRefReaderInner::Bit8(r) => {
+                let geoms = &r.split().header().planes;
+                let (ready, slices) = r.wait_planes(needed_rows)?;
+                Ok((ready, planes_to_bands(geoms, slices)))
+            }
+            JobRefReaderInner::Bit16(_) => Err(RefFailed),
+        }
+    }
+
+    /// Full-plane 16-bit band view once all rows have been confirmed published.
+    #[inline(always)]
+    pub fn cached_full_plane_bands_u16(&self) -> Option<[PlaneBand16<'_>; 3]> {
+        match &self.inner {
+            JobRefReaderInner::Bit16(r) => {
+                let geoms = &r.split().header().planes;
+                let slices = r.cached_full_planes()?;
+                Some(planes_to_bands16(geoms, slices))
+            }
+            JobRefReaderInner::Bit8(_) => None,
+        }
+    }
+
+    /// Waits for `needed_rows` on a >8-bit reference picture.
+    #[inline(always)]
+    pub fn wait_and_planes_u16(
+        &self,
+        needed_rows: usize,
+    ) -> Result<(usize, [PlaneBand16<'_>; 3]), RefFailed> {
+        match &self.inner {
+            JobRefReaderInner::Bit16(r) => {
+                let geoms = &r.split().header().planes;
+                let (ready, slices) = r.wait_planes(needed_rows)?;
+                Ok((ready, planes_to_bands16(geoms, slices)))
+            }
+            JobRefReaderInner::Bit8(_) => Err(RefFailed),
+        }
     }
 
     /// Full-frame macroblock metadata once all rows are confirmed published
     /// (zero atomics once per-buffer `FrontierCache`s are populated).
     #[inline(always)]
     pub(crate) fn cached_full_meta_ref(&self) -> Option<MbMetaRef<'_>> {
-        self.inner.cached_full_meta().map(meta_to_ref)
+        match &self.inner {
+            JobRefReaderInner::Bit8(r) => r.cached_full_meta().map(meta_to_ref),
+            JobRefReaderInner::Bit16(r) => r.cached_full_meta().map(meta_to_ref),
+        }
     }
 
     /// Waits until at least `needed_rows` are published and returns
@@ -891,7 +1474,10 @@ impl JobRefReader {
         if needed_rows > self.pic().mb_dims().mb_height() {
             return Err(RefFailed);
         }
-        let (ready, raw) = self.inner.wait_meta(needed_rows)?;
+        let (ready, raw) = match &self.inner {
+            JobRefReaderInner::Bit8(r) => r.wait_meta(needed_rows)?,
+            JobRefReaderInner::Bit16(r) => r.wait_meta(needed_rows)?,
+        };
         Ok((ready, meta_to_ref(raw)))
     }
 }
@@ -946,7 +1532,7 @@ mod miri_tests {
     }
 
     impl ExpandGeom {
-        fn of(pic: &ProgressivePic) -> Self {
+        fn of(pic: &PicHeader) -> Self {
             let (lw, lh) = pic.plane_dims(0);
             let (cw, ch) = pic.plane_dims(1);
             Self {
@@ -1155,6 +1741,58 @@ mod miri_tests {
         assert_eq!(meta.mv[0][3][0], [5, -3]);
         assert_eq!(meta.ref_index[1][2][0], 4);
     }
+
+    #[test]
+    fn bit16_picture_roundtrip_expand_wait_and_copy() {
+        let fmt10 = PicFormat {
+            bit_depth_luma: 10,
+            bit_depth_chroma: 10,
+            chroma_format_idc: 1,
+        };
+        let mut slot = ProgressivePic::try_new_with_format(16, 16, false, fmt10).expect("alloc 10b");
+        assert!(slot.has_planes());
+        let (mut writer, reader) = ProgressivePic::open(&mut slot, 9, false).expect("open 10b");
+        assert_eq!(writer.pic().format(), fmt10);
+        // Write a 10-bit gradient into luma and verify neutral chroma pre-fill.
+        {
+            let PicPlanesMut::Bit16(mut bands) = writer.tail_planes_mut_any() else {
+                panic!("expected Bit16 bands");
+            };
+            assert_eq!(bands[1].cursor_mut(0, 0).at(0, 0), 512);
+            for y in 0..16isize {
+                let mut cur = bands[0].cursor_mut(0, y);
+                let row = cur.row_mut(0, 0, 16);
+                for (x, p) in row.iter_mut().enumerate() {
+                    *p = ((y as u16) * 64 + (x as u16) * 3).min(1023);
+                }
+            }
+        }
+        writer.expand_all_planes_as_reference();
+        writer.finish();
+
+        assert!(reader.finalized_planes().is_none());
+        let planes16 = reader.finalized_planes_u16().expect("Bit16 planes");
+        assert!(!planes16[0].is_empty());
+        let job = reader.to_job_reader();
+        assert!(job.cached_full_plane_bands().is_none());
+        assert!(job.wait_and_planes(1).is_err());
+        let (ready, bands16) = job.wait_and_planes_u16(1).expect("wait_and_planes_u16");
+        assert_eq!(ready, 1);
+        assert_eq!(bands16[0].cursor(0, 0).at(0, 0), 0);
+        assert_eq!(bands16[0].cursor(15, 15).at(0, 0), 1005);
+        // Top/left border expansion replicated corner sample 0.
+        assert_eq!(bands16[0].cursor(-1, -1).at(0, 0), 0);
+        assert_eq!(bands16[0].cursor(16, 16).at(0, 0), 1005);
+
+        let mut dst_slot =
+            ProgressivePic::try_new_with_format(16, 16, false, fmt10).expect("dst 10b");
+        let (mut dst_w, dst_r) = ProgressivePic::open(&mut dst_slot, 10, true).expect("open dst");
+        assert!(dst_w.copy_active_planes_from(&reader));
+        dst_w.finish();
+        let dst_job = dst_r.to_job_reader();
+        let dst_bands = dst_job.cached_full_plane_bands_u16().expect("cached 16");
+        assert_eq!(dst_bands[0].cursor(15, 15).at(0, 0), 1005);
+    }
 }
 
 #[cfg(test)]
@@ -1172,7 +1810,7 @@ mod tests {
             writer.finish();
             let finalized = reader.finalized_planes().expect("finalized");
             let pic = reader.pic();
-            let geoms = &pic.header().planes;
+            let geoms = &pic.planes;
 
             let mb_ys: &[usize] = if mb_h == 1 {
                 &[0]
@@ -1218,12 +1856,12 @@ mod tests {
                                 );
                                 assert!((1..=mb_h).contains(&needed));
                                 let band_y = PlaneBand::from_raw_parts(
-                                    &finalized[0][..pic.plane_split_elem(0, needed)],
+                                    &finalized[0][..slot.plane_split_elem(0, needed)],
                                     geoms[0].stride,
                                     geoms[0].origin as isize,
                                 );
                                 let band_u = PlaneBand::from_raw_parts(
-                                    &finalized[1][..pic.plane_split_elem(1, needed)],
+                                    &finalized[1][..slot.plane_split_elem(1, needed)],
                                     geoms[1].stride,
                                     geoms[1].origin as isize,
                                 );

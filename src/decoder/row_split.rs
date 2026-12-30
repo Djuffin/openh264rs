@@ -430,6 +430,7 @@ impl<P, M0, M1, M2, H> RowSplit<P, M0, M1, M2, H> {
         &self.header
     }
 
+    #[cfg(test)]
     #[inline(always)]
     pub fn has_plane(&self, plane: usize) -> bool {
         self.planes[plane].len() > 0

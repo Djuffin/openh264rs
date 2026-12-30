@@ -40,8 +40,8 @@ use crate::decoder::bit_stream::{BsReader, RawDataBuffer};
 use crate::decoder::cabac_decoder::{SWelsCabacCtx, SWelsCabacDecEngine};
 use crate::decoder::deblocking::{expand_mb_row_planes, finalize_frame_deblocking_bands};
 use crate::decoder::decode_slice::{
-    IntraPredConstraint, construct_slice_worker, decode_slice_worker, g_kuiDequantCoeff,
-    g_kuiMatrixV,
+    IntraPredConstraint, construct_slice_worker, decode_slice_worker, decode_slice_worker_u16,
+    g_kuiDequantCoeff, g_kuiMatrixV,
 };
 use crate::decoder::decoder_context::{
     LIST_0, LIST_A, MAX_DPB_COUNT, MAX_LAYER_NUM, PGetIntraPred8x8Func, PGetIntraPredFunc,
@@ -611,6 +611,7 @@ pub struct WorkerState {
     pub dequant_coeff4x4_init: bool,
     pub dequant_cache_key: Option<(u64, i32, Option<SpsRef>)>,
     pub recon_coeff_batch: Box<[[i16; 384]; RECON_COEFF_BATCH]>,
+    pub recon_coeff_batch_i32: Option<Box<[[i32; 384]; RECON_COEFF_BATCH]>>,
     pub i16x16_luma_pred_func: [PGetIntraPredFunc; 7],
     pub i4x4_luma_pred_func: [PGetIntraPredFunc; 14],
     pub ichroma_pred_func: [PGetIntraPredFunc; 7],
@@ -638,6 +639,7 @@ impl WorkerState {
             dequant_coeff4x4_init: false,
             dequant_cache_key: None,
             recon_coeff_batch: boxed_array([0; 384]),
+            recon_coeff_batch_i32: None,
             i16x16_luma_pred_func: [None; 7],
             i4x4_luma_pred_func: [None; 14],
             ichroma_pred_func: [None; 7],
@@ -824,19 +826,38 @@ impl WorkerState {
                 coloc_cache: ColocMetaCache::new(slice.refs.coloc_ref()),
             };
 
-            let ret = decode_slice_worker(
-                &mut slice_ctx,
-                &mut self.dq,
-                pic_writer,
-                &slice.refs,
-                &mut slice.bits_read,
-                &mut self.recon_coeff_batch,
-                slice.need_reconstruct,
-                is_ref_nal,
-                max_inline_deblock_row,
-                allow_progressive_publish,
-                slice_recon_damaged,
-            );
+            let ret = if pic_writer.pic().format().is_high_bit_depth() {
+                let coeff_buf_i32 = self
+                    .recon_coeff_batch_i32
+                    .get_or_insert_with(|| boxed_array([0i32; 384]));
+                decode_slice_worker_u16(
+                    &mut slice_ctx,
+                    &mut self.dq,
+                    pic_writer,
+                    &slice.refs,
+                    &mut slice.bits_read,
+                    coeff_buf_i32,
+                    slice.need_reconstruct,
+                    is_ref_nal,
+                    max_inline_deblock_row,
+                    allow_progressive_publish,
+                    slice_recon_damaged,
+                )
+            } else {
+                decode_slice_worker(
+                    &mut slice_ctx,
+                    &mut self.dq,
+                    pic_writer,
+                    &slice.refs,
+                    &mut slice.bits_read,
+                    &mut self.recon_coeff_batch,
+                    slice.need_reconstruct,
+                    is_ref_nal,
+                    max_inline_deblock_row,
+                    allow_progressive_publish,
+                    slice_recon_damaged,
+                )
+            };
             if ret != ERR_NONE {
                 *slice_ctx.iErrorCode |= dsBitstreamError;
                 if !b_ec_active {
@@ -888,8 +909,9 @@ impl WorkerState {
             && self.dq.iMbHeight > 0
             && pic_writer.pic().has_planes()
         {
-            let (mut planes, meta) = pic_writer.tail_planes_and_all_mb_meta();
-            finalize_frame_deblocking_bands(&mut self.dq, &mut planes, &meta);
+            let format = pic_writer.pic().format();
+            let (mut planes, meta) = pic_writer.tail_planes_and_all_mb_meta_any();
+            finalize_frame_deblocking_bands(&mut self.dq, &mut planes, &meta, format);
         }
 
         if !parse_only
@@ -931,7 +953,7 @@ impl WorkerState {
                     .max(pic_writer.published_rows())
                     .min(dq_mb_h);
                 if start < dq_mb_h {
-                    let mut planes = pic_writer.tail_planes_mut();
+                    let mut planes = pic_writer.tail_planes_mut_any();
                     for mb_y in start..dq_mb_h {
                         expand_mb_row_planes(&mut planes, mb_y, dq_mb_h, pic_w, pic_h);
                     }

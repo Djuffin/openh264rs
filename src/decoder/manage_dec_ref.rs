@@ -410,16 +410,17 @@ pub fn WelsCheckAndRecoverForFutureDecoding(pCtx: &mut SWelsDecoderContext) -> i
                 if bCrossIdr
                     && writer.pic().width_px() == prev.pic.width_px()
                     && writer.pic().height_px() == prev.pic.height_px()
+                    && writer.pic().format() == prev.pic.pic().format()
                     && prev.pic.wait_complete().is_ok()
                 {
                     if !writer.copy_active_planes_from(&prev.pic) {
-                        writer.fill_active_planes(128);
+                        writer.fill_active_planes_neutral();
                     }
                 } else {
-                    writer.fill_active_planes(128);
+                    writer.fill_active_planes_neutral();
                 }
             } else {
-                writer.fill_active_planes(128);
+                writer.fill_active_planes_neutral();
             }
             writer.fill_all_mb_type(MB_TYPE_INTRA16x16);
             writer.expand_all_planes_as_reference();
@@ -718,16 +719,17 @@ pub fn WelsFillFrameNumGaps(
             debug_assert!(!writer.same_pic(&prev_entry.pic));
             if writer.pic().width_px() == prev_entry.pic.width_px()
                 && writer.pic().height_px() == prev_entry.pic.height_px()
+                && writer.pic().format() == prev_entry.pic.pic().format()
                 && prev_entry.pic.wait_complete().is_ok()
             {
                 if !writer.copy_active_planes_from(&prev_entry.pic) {
-                    writer.fill_active_planes(128);
+                    writer.fill_active_planes_neutral();
                 }
             } else {
-                writer.fill_active_planes(128);
+                writer.fill_active_planes_neutral();
             }
         } else {
-            writer.fill_active_planes(128);
+            writer.fill_active_planes_neutral();
         }
         writer.fill_all_mb_type(MB_TYPE_INTRA16x16);
         writer.expand_all_planes_as_reference();

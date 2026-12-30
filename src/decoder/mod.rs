@@ -19,6 +19,7 @@ pub mod error_concealment;
 pub(crate) mod frame_job;
 pub(crate) mod frontier_buf;
 pub mod get_intra_predictor;
+pub(crate) mod high_bit_depth;
 pub mod manage_dec_ref;
 pub mod mv_pred;
 pub(crate) mod nalu;

@@ -37,8 +37,10 @@
 #![forbid(unsafe_code)]
 
 use crate::decoder::frame_job::EcSnapshot;
-use crate::decoder::progressive_pic::{PicReader, PicWriter, ProgressivePic};
-use crate::safe::plane::{PlaneBand, PlaneBandMut};
+use crate::decoder::progressive_pic::{
+    PicHeader, PicPlaneBands, PicPlanesMut, PicReader, PicWriter,
+};
+use crate::safe::plane::{PlaneBand, PlaneBand16, PlaneBandMut, PlaneBandMut16};
 
 // ============================================================================
 // Constants and Error Concealment Modes
@@ -152,7 +154,7 @@ pub(crate) fn need_error_con(dq: &DqLayerState, mb_w: usize, mb_h: usize) -> boo
 }
 
 #[inline]
-pub(crate) fn get_ec_pic_width_px(pic: &ProgressivePic, sps_mb_width: i32) -> i32 {
+pub(crate) fn get_ec_pic_width_px(pic: &PicHeader, sps_mb_width: i32) -> i32 {
     if pic.width_px() > 0 {
         pic.width_px()
     } else {
@@ -161,7 +163,7 @@ pub(crate) fn get_ec_pic_width_px(pic: &ProgressivePic, sps_mb_width: i32) -> i3
 }
 
 #[inline]
-pub(crate) fn get_ec_pic_height_px(pic: &ProgressivePic, sps_mb_height: i32) -> i32 {
+pub(crate) fn get_ec_pic_height_px(pic: &PicHeader, sps_mb_height: i32) -> i32 {
     if pic.height_px() > 0 {
         pic.height_px()
     } else {
@@ -174,7 +176,7 @@ fn bound_ec_mb_dims(
     sps_mb_width: usize,
     sps_mb_height: usize,
     layer: &DqLayerState,
-    pic: &ProgressivePic,
+    pic: &PicHeader,
 ) -> (usize, usize) {
     let mut mb_width = sps_mb_width.min(layer.grid.dims().mb_width());
     let mut mb_height = sps_mb_height.min(layer.grid.dims().mb_height());
@@ -207,11 +209,15 @@ fn bound_ec_mb_dims(
 
 #[inline]
 pub(crate) fn is_ec_ref_pic_compatible(
-    dst: &ProgressivePic,
-    src: &ProgressivePic,
+    dst: &PicHeader,
+    src: &PicHeader,
     sps_mb_width: i32,
     sps_mb_height: i32,
 ) -> bool {
+    if dst.format() != src.format() {
+        return false;
+    }
+
     let dst_w = get_ec_pic_width_px(dst, sps_mb_width);
     let dst_h = get_ec_pic_height_px(dst, sps_mb_height);
     let src_w = get_ec_pic_width_px(src, sps_mb_width);
@@ -273,10 +279,10 @@ pub(crate) fn do_error_con_frame_copy(
 
     if let Some(r) = src {
         if !pDec.copy_active_planes_from(r) {
-            pDec.fill_active_planes(128);
+            pDec.fill_active_planes_neutral();
         }
     } else {
-        pDec.fill_active_planes(128);
+        pDec.fill_active_planes_neutral();
     }
     if pDec.published_rows() == 0 {
         pDec.fill_all_mb_type(MB_TYPE_INTRA16x16);
@@ -336,12 +342,15 @@ pub(crate) fn do_error_con_slice_copy(
         }
     }
 
-    let src_bands = src.and_then(|r| r.finalized_plane_bands());
+    let src_bands = src.and_then(|r| r.finalized_plane_bands_any());
     let installed = ec.copy_installed;
     let has_src = src.is_some();
     let decoded_flags = dq.grid.mb_correctly_decoded_flag.as_slice();
     let published_rows = pDec.published_rows();
-    let mut dst_bands = pDec.tail_planes_mut();
+    let format = pDec.pic().format();
+    let neutral_y = format.neutral_luma();
+    let neutral_c = format.neutral_chroma();
+    let mut dst_bands = pDec.tail_planes_mut_any();
 
     for iMbY in 0..iMbHeight {
         for iMbX in 0..iMbWidth {
@@ -353,31 +362,67 @@ pub(crate) fn do_error_con_slice_copy(
             if iMbY < published_rows {
                 continue;
             }
-            if has_src {
-                if installed && let Some(ref sb) = src_bands {
-                    for (plane, size) in [(0usize, 16isize), (1, 8), (2, 8)] {
-                        if sb[plane].is_empty() || dst_bands[plane].is_empty() {
-                            continue;
+            match &mut dst_bands {
+                PicPlanesMut::Bit8(dst8) => {
+                    if has_src {
+                        if installed && let Some(PicPlaneBands::Bit8(ref sb)) = src_bands {
+                            for (plane, size) in [(0usize, 16isize), (1, 8), (2, 8)] {
+                                if sb[plane].is_empty() || dst8[plane].is_empty() {
+                                    continue;
+                                }
+                                let (x, y) = ((iMbX as isize) * size, (iMbY as isize) * size);
+                                let src_cur = sb[plane].cursor(x, y);
+                                let mut dst_cur = dst8[plane].cursor_mut(x, y);
+                                if plane == 0 {
+                                    copy_16x16(&src_cur, &mut dst_cur);
+                                } else {
+                                    copy_8x8(&src_cur, &mut dst_cur);
+                                }
+                            }
                         }
-                        let (x, y) = ((iMbX as isize) * size, (iMbY as isize) * size);
-                        let src_cur = sb[plane].cursor(x, y);
-                        let mut dst_cur = dst_bands[plane].cursor_mut(x, y);
-                        if plane == 0 {
-                            copy_16x16(&src_cur, &mut dst_cur);
-                        } else {
-                            copy_8x8(&src_cur, &mut dst_cur);
+                    } else {
+                        for (plane, size) in [(0usize, 16isize), (1, 8), (2, 8)] {
+                            if dst8[plane].is_empty() {
+                                continue;
+                            }
+                            let val = if plane == 0 { neutral_y } else { neutral_c } as u8;
+                            let (x, y) = ((iMbX as isize) * size, (iMbY as isize) * size);
+                            let mut cur = dst8[plane].cursor_mut(x, y);
+                            for r in 0..size {
+                                cur.row_mut(r, 0, size as usize).fill(val);
+                            }
                         }
                     }
                 }
-            } else {
-                for (plane, size) in [(0usize, 16isize), (1, 8), (2, 8)] {
-                    if dst_bands[plane].is_empty() {
-                        continue;
-                    }
-                    let (x, y) = ((iMbX as isize) * size, (iMbY as isize) * size);
-                    let mut cur = dst_bands[plane].cursor_mut(x, y);
-                    for r in 0..size {
-                        cur.row_mut(r, 0, size as usize).fill(128);
+                PicPlanesMut::Bit16(dst16) => {
+                    if has_src {
+                        if installed && let Some(PicPlaneBands::Bit16(ref sb)) = src_bands {
+                            for (plane, size) in [(0usize, 16isize), (1, 8), (2, 8)] {
+                                if sb[plane].is_empty() || dst16[plane].is_empty() {
+                                    continue;
+                                }
+                                let (x, y) = ((iMbX as isize) * size, (iMbY as isize) * size);
+                                let src_cur = sb[plane].cursor(x, y);
+                                let mut dst_cur = dst16[plane].cursor_mut(x, y);
+                                for r in 0..size {
+                                    dst_cur
+                                        .row_mut(r, 0, size as usize)
+                                        .copy_from_slice(src_cur.row(r, 0, size as usize));
+                                }
+                            }
+                        }
+                    } else {
+                        for (plane, size) in [(0usize, 16isize), (1, 8), (2, 8)] {
+                            if dst16[plane].is_empty() {
+                                continue;
+                            }
+                            let val = if plane == 0 { neutral_y } else { neutral_c };
+                            let (x, y) = ((iMbX as isize) * size, (iMbY as isize) * size);
+                            let mut cur = dst16[plane].cursor_mut(x, y);
+                            for r in 0..size {
+                                cur.row_mut(r, 0, size as usize).fill(val);
+                            }
+                        }
                     }
                 }
             }
@@ -387,7 +432,7 @@ pub(crate) fn do_error_con_slice_copy(
     clear_concealed_mb_types(pDec, decoded_flags, iMbWidth, iMbHeight, published_rows);
 }
 
-/// Fallback motion compensation handler for macroblock reconstruction.
+/// Fallback motion compensation handler for 8-bit macroblock error concealment.
 #[inline]
 fn base_mc_bands(
     copy_installed: bool,
@@ -400,8 +445,6 @@ fn base_mc_bands(
     let iFullMVx = (iXOffset << 2) + (iMVs[0] as i32);
     let iFullMVy = (iYOffset << 2) + (iMVs[1] as i32);
 
-    // Source sample coordinates: the full MV shifted by two for luma, three for
-    // chroma.
     let (sx_l, sy_l) = ((iFullMVx >> 2) as isize, (iFullMVy >> 2) as isize);
     let (sx_c, sy_c) = ((iFullMVx >> 3) as isize, (iFullMVy >> 3) as isize);
     let (dx_l, dy_l) = (iXOffset as isize, iYOffset as isize);
@@ -410,7 +453,6 @@ fn base_mc_bands(
     if !copy_installed {
         return;
     }
-    // Unallocated planes are skipped; a cursor over an empty band panics.
     if src[0].is_empty() || dst[0].is_empty() {
         return;
     }
@@ -429,119 +471,140 @@ fn base_mc_bands(
     }
 }
 
+/// Fallback motion compensation handler for >8-bit (`u16`) macroblock error concealment.
+#[inline]
+fn base_mc_bands_u16(
+    copy_installed: bool,
+    src: &[PlaneBand16<'_>; 3],
+    dst: &mut [PlaneBandMut16<'_>; 3],
+    iXOffset: i32,
+    iYOffset: i32,
+    iMVs: [i16; 2],
+) {
+    if !copy_installed || src[0].is_empty() || dst[0].is_empty() {
+        return;
+    }
+    let iFullMVx = (iXOffset << 2) + (iMVs[0] as i32);
+    let iFullMVy = (iYOffset << 2) + (iMVs[1] as i32);
+    let (sx_l, sy_l) = ((iFullMVx >> 2) as isize, (iFullMVy >> 2) as isize);
+    let (sx_c, sy_c) = ((iFullMVx >> 3) as isize, (iFullMVy >> 3) as isize);
+    let (dx_l, dy_l) = (iXOffset as isize, iYOffset as isize);
+    let (dx_c, dy_c) = ((iXOffset >> 1) as isize, (iYOffset >> 1) as isize);
+
+    let sc = src[0].cursor(sx_l, sy_l);
+    let mut dc = dst[0].cursor_mut(dx_l, dy_l);
+    for r in 0..16isize {
+        dc.row_mut(r, 0, 16).copy_from_slice(sc.row(r, 0, 16));
+    }
+    for i in 1..3usize {
+        if src[i].is_empty() || dst[i].is_empty() {
+            continue;
+        }
+        let sc = src[i].cursor(sx_c, sy_c);
+        let mut dc = dst[i].cursor_mut(dx_c, dy_c);
+        for r in 0..8isize {
+            dc.row_mut(r, 0, 8).copy_from_slice(sc.row(r, 0, 8));
+        }
+    }
+}
+
 /// Applies motion-compensated error concealment for a single lost macroblock.
 #[allow(clippy::too_many_arguments)]
 fn do_mb_ec_mv_copy(
     ec: &EcSnapshot,
     ec_mv0: [i32; 2],
     ec_ref0: Option<&(PicReader, i32)>,
-    src_bands: &[PlaneBand<'_>; 3],
+    src_bands: &PicPlaneBands<'_>,
     src_reader: &PicReader,
     src_poc: i32,
-    dst_bands: &mut [PlaneBandMut<'_>; 3],
+    dst_bands: &mut PicPlanesMut<'_>,
     iMbX: i32,
     iMbY: i32,
     iPicWidth: i32,
     iPicHeight: i32,
 ) {
-    let mut iMVs = [0i16; 2];
     let iMbXInPix = iMbX << 4;
     let iMbYInPix = iMbY << 4;
     let iCurrPoc = ec.cur_frame_poc;
 
-    let Some((ec_ref_reader, ec_ref_poc)) = ec_ref0 else {
-        // Zero-motion copy: source and destination at the same macroblock.
-        base_mc_bands(
-            ec.copy_installed,
-            src_bands,
-            dst_bands,
-            iMbXInPix,
-            iMbYInPix,
-            [0, 0],
-        );
-        return;
+    let iMVs = match ec_ref0 {
+        None => [0i16; 2],
+        Some(_) if ec.cur_idr_flag => [0i16; 2],
+        Some((ec_ref_reader, ec_ref_poc)) => {
+            let mut mvs = [0i16; 2];
+            if ec_ref_reader.same_pic(src_reader) {
+                mvs[0] = ec_mv0[0] as i16;
+                mvs[1] = ec_mv0[1] as i16;
+            } else {
+                let iScale0 = (*ec_ref_poc as i64) - (iCurrPoc as i64);
+                let iScale1 = (src_poc as i64) - (iCurrPoc as i64);
+                mvs[0] = if iScale0 == 0 {
+                    0
+                } else {
+                    ((ec_mv0[0] as i64) * iScale1 / iScale0) as i16
+                };
+                mvs[1] = if iScale0 == 0 {
+                    0
+                } else {
+                    ((ec_mv0[1] as i64) * iScale1 / iScale0) as i16
+                };
+            }
+
+            let mut iFullMVx = (iMbXInPix << 2) + (mvs[0] as i32);
+            let mut iFullMVy = (iMbYInPix << 2) + (mvs[1] as i32);
+
+            let mut iPicWidthLeftLimit = 0;
+            let mut iPicHeightTopLimit = 0;
+            let mut iPicWidthRightLimit = iPicWidth;
+            let mut iPicHeightBottomLimit = iPicHeight;
+
+            if let Some(crop) = ec.frame_crop {
+                iPicWidthLeftLimit = crop.iLeftOffset;
+                iPicWidthRightLimit = iPicWidth - crop.iRightOffset;
+                iPicHeightTopLimit = crop.iTopOffset;
+                iPicHeightBottomLimit = iPicHeight - crop.iBottomOffset;
+            }
+
+            let iMinLeftOffset = (iPicWidthLeftLimit + 2) * 4;
+            let iMaxRightOffset = (iPicWidthRightLimit - 18) * 4;
+            let iMinTopOffset = (iPicHeightTopLimit + 2) * 4;
+            let iMaxBottomOffset = (iPicHeightBottomLimit - 18) * 4;
+
+            if iFullMVx < iMinLeftOffset {
+                iFullMVx = (iFullMVx >> 2) * 4;
+                iFullMVx = WELS_MAX(iPicWidthLeftLimit, iFullMVx);
+            } else if iFullMVx > iMaxRightOffset {
+                iFullMVx = (iFullMVx >> 2) * 4;
+                iFullMVx = WELS_MIN((iPicWidthRightLimit - 16) * 4, iFullMVx);
+            }
+
+            if iFullMVy < iMinTopOffset {
+                iFullMVy = (iFullMVy >> 2) * 4;
+                iFullMVy = WELS_MAX(iPicHeightTopLimit, iFullMVy);
+            } else if iFullMVy > iMaxBottomOffset {
+                iFullMVy = (iFullMVy >> 2) * 4;
+                iFullMVy = WELS_MIN((iPicHeightBottomLimit - 16) * 4, iFullMVy);
+            }
+
+            iFullMVx = iFullMVx.clamp(0, (iPicWidth - 16).max(0) * 4);
+            iFullMVy = iFullMVy.clamp(0, (iPicHeight - 16).max(0) * 4);
+
+            [
+                (iFullMVx - (iMbXInPix << 2)) as i16,
+                (iFullMVy - (iMbYInPix << 2)) as i16,
+            ]
+        }
     };
 
-    if ec.cur_idr_flag {
-        base_mc_bands(
-            ec.copy_installed,
-            src_bands,
-            dst_bands,
-            iMbXInPix,
-            iMbYInPix,
-            [0, 0],
-        );
-        return;
+    match (src_bands, dst_bands) {
+        (PicPlaneBands::Bit8(s), PicPlanesMut::Bit8(d)) => {
+            base_mc_bands(ec.copy_installed, s, d, iMbXInPix, iMbYInPix, iMVs);
+        }
+        (PicPlaneBands::Bit16(s), PicPlanesMut::Bit16(d)) => {
+            base_mc_bands_u16(ec.copy_installed, s, d, iMbXInPix, iMbYInPix, iMVs);
+        }
+        _ => {}
     }
-
-    if ec_ref_reader.same_pic(src_reader) {
-        iMVs[0] = ec_mv0[0] as i16;
-        iMVs[1] = ec_mv0[1] as i16;
-    } else {
-        let iScale0 = (*ec_ref_poc as i64) - (iCurrPoc as i64);
-        let iScale1 = (src_poc as i64) - (iCurrPoc as i64);
-        iMVs[0] = if iScale0 == 0 {
-            0
-        } else {
-            ((ec_mv0[0] as i64) * iScale1 / iScale0) as i16
-        };
-        iMVs[1] = if iScale0 == 0 {
-            0
-        } else {
-            ((ec_mv0[1] as i64) * iScale1 / iScale0) as i16
-        };
-    }
-
-    let mut iFullMVx = (iMbXInPix << 2) + (iMVs[0] as i32);
-    let mut iFullMVy = (iMbYInPix << 2) + (iMVs[1] as i32);
-
-    let mut iPicWidthLeftLimit = 0;
-    let mut iPicHeightTopLimit = 0;
-    let mut iPicWidthRightLimit = iPicWidth;
-    let mut iPicHeightBottomLimit = iPicHeight;
-
-    if let Some(crop) = ec.frame_crop {
-        iPicWidthLeftLimit = crop.iLeftOffset;
-        iPicWidthRightLimit = iPicWidth - crop.iRightOffset;
-        iPicHeightTopLimit = crop.iTopOffset;
-        iPicHeightBottomLimit = iPicHeight - crop.iBottomOffset;
-    }
-
-    let iMinLeftOffset = (iPicWidthLeftLimit + 2) * 4;
-    let iMaxRightOffset = (iPicWidthRightLimit - 18) * 4;
-    let iMinTopOffset = (iPicHeightTopLimit + 2) * 4;
-    let iMaxBottomOffset = (iPicHeightBottomLimit - 18) * 4;
-
-    if iFullMVx < iMinLeftOffset {
-        iFullMVx = (iFullMVx >> 2) * 4;
-        iFullMVx = WELS_MAX(iPicWidthLeftLimit, iFullMVx);
-    } else if iFullMVx > iMaxRightOffset {
-        iFullMVx = (iFullMVx >> 2) * 4;
-        iFullMVx = WELS_MIN((iPicWidthRightLimit - 16) * 4, iFullMVx);
-    }
-
-    if iFullMVy < iMinTopOffset {
-        iFullMVy = (iFullMVy >> 2) * 4;
-        iFullMVy = WELS_MAX(iPicHeightTopLimit, iFullMVy);
-    } else if iFullMVy > iMaxBottomOffset {
-        iFullMVy = (iFullMVy >> 2) * 4;
-        iFullMVy = WELS_MIN((iPicHeightBottomLimit - 16) * 4, iFullMVy);
-    }
-
-    iFullMVx = iFullMVx.clamp(0, (iPicWidth - 16).max(0) * 4);
-    iFullMVy = iFullMVy.clamp(0, (iPicHeight - 16).max(0) * 4);
-
-    iMVs[0] = (iFullMVx - (iMbXInPix << 2)) as i16;
-    iMVs[1] = (iFullMVy - (iMbYInPix << 2)) as i16;
-
-    base_mc_bands(
-        ec.copy_installed,
-        src_bands,
-        dst_bands,
-        iMbXInPix,
-        iMbYInPix,
-        iMVs,
-    );
 }
 
 /// Gathers motion vector statistics from correctly decoded macroblocks in the current picture.
@@ -721,14 +784,19 @@ pub(crate) fn do_error_con_slice_mv_copy(
             prev = None;
         }
     }
-    let prev_src =
-        prev.and_then(|(r, poc)| r.finalized_plane_bands().map(|bands| (r, *poc, bands)));
+    let prev_src = prev.and_then(|(r, poc)| {
+        r.finalized_plane_bands_any()
+            .map(|bands| (r, *poc, bands))
+    });
 
     let iPicWidth = (iMbWidth << 4) as i32;
     let iPicHeight = (iMbHeight << 4) as i32;
     let decoded_flags = dq.grid.mb_correctly_decoded_flag.as_slice();
     let published_rows = pDec.published_rows();
-    let mut dst_bands = pDec.tail_planes_mut();
+    let format = pDec.pic().format();
+    let neutral_y = format.neutral_luma();
+    let neutral_c = format.neutral_chroma();
+    let mut dst_bands = pDec.tail_planes_mut_any();
 
     for iMbY in 0..iMbHeight {
         for iMbX in 0..iMbWidth {
@@ -755,20 +823,42 @@ pub(crate) fn do_error_con_slice_mv_copy(
                     iPicHeight,
                 );
             } else {
-                // Grey fill.
-                let (x, y) = ((iMbX as isize) << 4, (iMbY as isize) << 4);
-                if !dst_bands[0].is_empty() {
-                    let mut cur = dst_bands[0].cursor_mut(x, y);
-                    for dy in 0..16 {
-                        cur.row_mut(dy, 0, 16).fill(128);
+                // Neutral grey fill.
+                match &mut dst_bands {
+                    PicPlanesMut::Bit8(dst8) => {
+                        let (x, y) = ((iMbX as isize) << 4, (iMbY as isize) << 4);
+                        if !dst8[0].is_empty() {
+                            let mut cur = dst8[0].cursor_mut(x, y);
+                            for dy in 0..16 {
+                                cur.row_mut(dy, 0, 16).fill(neutral_y as u8);
+                            }
+                        }
+                        let (x, y) = ((iMbX as isize) << 3, (iMbY as isize) << 3);
+                        for band in dst8.iter_mut().skip(1) {
+                            if !band.is_empty() {
+                                let mut cur = band.cursor_mut(x, y);
+                                for dy in 0..8 {
+                                    cur.row_mut(dy, 0, 8).fill(neutral_c as u8);
+                                }
+                            }
+                        }
                     }
-                }
-                let (x, y) = ((iMbX as isize) << 3, (iMbY as isize) << 3);
-                for band in dst_bands.iter_mut().skip(1) {
-                    if !band.is_empty() {
-                        let mut cur = band.cursor_mut(x, y);
-                        for dy in 0..8 {
-                            cur.row_mut(dy, 0, 8).fill(128);
+                    PicPlanesMut::Bit16(dst16) => {
+                        let (x, y) = ((iMbX as isize) << 4, (iMbY as isize) << 4);
+                        if !dst16[0].is_empty() {
+                            let mut cur = dst16[0].cursor_mut(x, y);
+                            for dy in 0..16 {
+                                cur.row_mut(dy, 0, 16).fill(neutral_y);
+                            }
+                        }
+                        let (x, y) = ((iMbX as isize) << 3, (iMbY as isize) << 3);
+                        for band in dst16.iter_mut().skip(1) {
+                            if !band.is_empty() {
+                                let mut cur = band.cursor_mut(x, y);
+                                for dy in 0..8 {
+                                    cur.row_mut(dy, 0, 8).fill(neutral_c);
+                                }
+                            }
                         }
                     }
                 }
@@ -837,6 +927,7 @@ pub(crate) fn implement_error_con_worker(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::decoder::progressive_pic::ProgressivePic;
     use crate::safe::mb_grid::MbDims;
 
     fn alloc_writer(
@@ -845,7 +936,7 @@ mod tests {
         frame_id: u64,
         _poc: i32,
         fill: u8,
-    ) -> (std::sync::Arc<ProgressivePic>, PicWriter, PicReader) {
+    ) -> (ProgressivePic, PicWriter, PicReader) {
         let mut pic = ProgressivePic::try_new(w_px, h_px).expect("alloc progressive pic");
         let (mut pw, pr) = ProgressivePic::open(&mut pic, frame_id, true).expect("open");
         pw.fill_active_planes(fill);

@@ -85,8 +85,9 @@ pub use crate::decoder::slice::EWelsSliceType;
 
 use crate::common::expand_pic::expand_mb_row;
 use crate::decoder::decoder_core::SliceDeblockParams;
+use crate::decoder::high_bit_depth;
 use crate::decoder::progressive_pic::{
-    MbMetaRef, PAD_CHROMA, PAD_LUMA, ROW_PX_CHROMA, ROW_PX_LUMA,
+    MbMetaRef, PAD_CHROMA, PAD_LUMA, PicFormat, PicPlanesMut, ROW_PX_CHROMA, ROW_PX_LUMA,
 };
 use crate::safe::plane::{PlaneBandMut, PlaneCursorMut};
 use crate::simd::kernels;
@@ -1031,6 +1032,7 @@ fn DeblockingInterMb(
     pFilter: &mut SDeblockingFilter,
     nBS: &[[u32; 4]; 2],
     iBoundryFlag: i32,
+    is_mono: bool,
 ) {
     let iMbXyIndex = pCurDqLayer.iMbXyIndex;
     let is_8x8 = *pCurDqLayer
@@ -1094,7 +1096,7 @@ fn DeblockingInterMb(
     let mut c_index_a = 0i32;
     let mut c_alpha = 0i32;
     let mut c_beta = 0i32;
-    if (bs_v2 | bs_h2) != 0 && same_cur_chroma_qp {
+    if !is_mono && (bs_v2 | bs_h2) != 0 && same_cur_chroma_qp {
         GET_ALPHA_BETA_FROM_QP(
             pCurChromaQp[0] as i32,
             pFilter.iSliceAlphaC0Offset as i32,
@@ -1104,7 +1106,7 @@ fn DeblockingInterMb(
             &mut c_beta,
         );
     }
-    let chroma_inner_active = c_alpha > 0 && c_beta > 0;
+    let chroma_inner_active = !is_mono && c_alpha > 0 && c_beta > 0;
 
     // Vertical margin
     if bs_v0 != 0 {
@@ -1119,10 +1121,14 @@ fn DeblockingInterMb(
 
         if (bs_v0 & 0xFF) == 0x04 {
             FilteringEdgeLumaIntraV(pFilter, &mut curY, iLineSize);
-            FilteringEdgeChromaIntraV(pFilter, &mut curCb, &mut curCr, iLineSizeUV);
+            if !is_mono {
+                FilteringEdgeChromaIntraV(pFilter, &mut curCb, &mut curCr, iLineSizeUV);
+            }
         } else {
             FilteringEdgeLumaV(pFilter, &mut curY, iLineSize, bs_v0);
-            FilteringEdgeChromaV(pFilter, &mut curCb, &mut curCr, iLineSizeUV, bs_v0);
+            if !is_mono {
+                FilteringEdgeChromaV(pFilter, &mut curCb, &mut curCr, iLineSizeUV, bs_v0);
+            }
         }
     }
 
@@ -1150,28 +1156,30 @@ fn DeblockingInterMb(
                 &tc,
             );
         }
-        if same_cur_chroma_qp {
-            if chroma_inner_active {
-                let tc = tc0_lookup_u32(c_index_a, bs_v2, 1);
-                deblock_chroma_lt4(
+        if !is_mono {
+            if same_cur_chroma_qp {
+                if chroma_inner_active {
+                    let tc = tc0_lookup_u32(c_index_a, bs_v2, 1);
+                    deblock_chroma_lt4(
+                        &mut curCb.reborrow(4, 0),
+                        &mut curCr.reborrow(4, 0),
+                        1,
+                        iLineSizeUV as isize,
+                        c_alpha,
+                        c_beta,
+                        &tc,
+                    );
+                }
+            } else {
+                pFilter.iChromaQP = pCurChromaQp;
+                filter_chroma_split_qp_v(
+                    pFilter,
                     &mut curCb.reborrow(4, 0),
                     &mut curCr.reborrow(4, 0),
-                    1,
-                    iLineSizeUV as isize,
-                    c_alpha,
-                    c_beta,
-                    &tc,
+                    iLineSizeUV,
+                    bs_v2,
                 );
             }
-        } else {
-            pFilter.iChromaQP = pCurChromaQp;
-            filter_chroma_split_qp_v(
-                pFilter,
-                &mut curCb.reborrow(4, 0),
-                &mut curCr.reborrow(4, 0),
-                iLineSizeUV,
-                bs_v2,
-            );
         }
     }
 
@@ -1200,10 +1208,14 @@ fn DeblockingInterMb(
 
         if (bs_h0 & 0xFF) == 0x04 {
             FilteringEdgeLumaIntraH(pFilter, &mut curY, iLineSize);
-            FilteringEdgeChromaIntraH(pFilter, &mut curCb, &mut curCr, iLineSizeUV);
+            if !is_mono {
+                FilteringEdgeChromaIntraH(pFilter, &mut curCb, &mut curCr, iLineSizeUV);
+            }
         } else {
             FilteringEdgeLumaH(pFilter, &mut curY, iLineSize, bs_h0);
-            FilteringEdgeChromaH(pFilter, &mut curCb, &mut curCr, iLineSizeUV, bs_h0);
+            if !is_mono {
+                FilteringEdgeChromaH(pFilter, &mut curCb, &mut curCr, iLineSizeUV, bs_h0);
+            }
         }
     }
 
@@ -1231,28 +1243,30 @@ fn DeblockingInterMb(
                 &tc,
             );
         }
-        if same_cur_chroma_qp {
-            if chroma_inner_active {
-                let tc = tc0_lookup_u32(c_index_a, bs_h2, 1);
-                deblock_chroma_lt4(
+        if !is_mono {
+            if same_cur_chroma_qp {
+                if chroma_inner_active {
+                    let tc = tc0_lookup_u32(c_index_a, bs_h2, 1);
+                    deblock_chroma_lt4(
+                        &mut curCb.reborrow(0, 4),
+                        &mut curCr.reborrow(0, 4),
+                        iLineSizeUV as isize,
+                        1,
+                        c_alpha,
+                        c_beta,
+                        &tc,
+                    );
+                }
+            } else {
+                pFilter.iChromaQP = pCurChromaQp;
+                filter_chroma_split_qp_h(
+                    pFilter,
                     &mut curCb.reborrow(0, 4),
                     &mut curCr.reborrow(0, 4),
-                    iLineSizeUV as isize,
-                    1,
-                    c_alpha,
-                    c_beta,
-                    &tc,
+                    iLineSizeUV,
+                    bs_h2,
                 );
             }
-        } else {
-            pFilter.iChromaQP = pCurChromaQp;
-            filter_chroma_split_qp_h(
-                pFilter,
-                &mut curCb.reborrow(0, 4),
-                &mut curCr.reborrow(0, 4),
-                iLineSizeUV,
-                bs_h2,
-            );
         }
     }
 
@@ -1541,10 +1555,13 @@ fn DeblockingIntraMb(
     planes: &mut [PlaneBandMut<'_>; 3],
     pFilter: &mut SDeblockingFilter,
     iBoundryFlag: i32,
+    is_mono: bool,
 ) {
     let [planeY, planeCb, planeCr] = planes;
     FilteringEdgeLumaHV(pCurDqLayer, planeY, pFilter, iBoundryFlag);
-    FilteringEdgeChromaHV(pCurDqLayer, planeCb, planeCr, pFilter, iBoundryFlag);
+    if !is_mono {
+        FilteringEdgeChromaHV(pCurDqLayer, planeCb, planeCr, pFilter, iBoundryFlag);
+    }
 }
 
 // Macroblock-Level Top-Level Deblocking Dispatcher
@@ -1560,12 +1577,13 @@ fn MbUsesList1(pCurDqLayer: &DqLayerState, iMbXy: i32) -> bool {
 
 pub(crate) fn deblock_mb_bands(
     pCurDqLayer: &DqLayerState,
-    planes: &mut [PlaneBandMut<'_>; 3],
+    planes: &mut PicPlanesMut<'_>,
     meta: &MbMetaRef<'_>,
     pFilter: &mut SDeblockingFilter,
     iBoundryFlag: i32,
+    format: PicFormat,
 ) {
-    if planes[0].is_empty() {
+    if planes.is_empty() {
         return;
     }
     let iMbXyIndex = pCurDqLayer.iMbXyIndex;
@@ -1575,7 +1593,26 @@ pub(crate) fn deblock_mb_bands(
 
     match iCurMbType {
         MB_TYPE_INTRA4x4 | MB_TYPE_INTRA8x8 | MB_TYPE_INTRA16x16 | MB_TYPE_INTRA_PCM => {
-            DeblockingIntraMb(pCurDqLayer, planes, pFilter, iBoundryFlag);
+            match planes {
+                PicPlanesMut::Bit8(p8) => {
+                    DeblockingIntraMb(
+                        pCurDqLayer,
+                        p8,
+                        pFilter,
+                        iBoundryFlag,
+                        format.is_monochrome(),
+                    );
+                }
+                PicPlanesMut::Bit16(p16) => {
+                    high_bit_depth::deblock_intra_mb_u16(
+                        pCurDqLayer,
+                        p16,
+                        pFilter,
+                        iBoundryFlag,
+                        format,
+                    );
+                }
+            }
         }
         _ => {
             let mut nBS = [[0u32; 4]; 2];
@@ -1706,7 +1743,28 @@ pub(crate) fn deblock_mb_bands(
                 }
             }
 
-            DeblockingInterMb(pCurDqLayer, planes, pFilter, &nBS, iBoundryFlag);
+            match planes {
+                PicPlanesMut::Bit8(p8) => {
+                    DeblockingInterMb(
+                        pCurDqLayer,
+                        p8,
+                        pFilter,
+                        &nBS,
+                        iBoundryFlag,
+                        format.is_monochrome(),
+                    );
+                }
+                PicPlanesMut::Bit16(p16) => {
+                    high_bit_depth::deblock_inter_mb_u16(
+                        pCurDqLayer,
+                        p16,
+                        pFilter,
+                        &nBS,
+                        iBoundryFlag,
+                        format,
+                    );
+                }
+            }
         }
     }
 }
@@ -1916,48 +1974,31 @@ pub fn WelsRecordRefPicturesSlice(
 }
 
 /// Expands reference border padding for a single macroblock row `mb_y` (`0..mb_h`)
-/// across luma and chroma plane bands.
+/// across luma and chroma plane bands (8-bit or >8-bit).
 pub(crate) fn expand_mb_row_planes(
-    planes: &mut [PlaneBandMut<'_>; 3],
+    planes: &mut PicPlanesMut<'_>,
     mb_y: usize,
     mb_h: usize,
     pic_w: usize,
     pic_h: usize,
 ) {
-    if !planes[0].is_empty() {
-        expand_mb_row(
-            &mut planes[0],
-            mb_y,
-            mb_h,
-            pic_w,
-            pic_h,
-            PAD_LUMA,
-            ROW_PX_LUMA,
-        );
-    }
-    let cw = pic_w >> 1;
-    let ch = pic_h >> 1;
-    if !planes[1].is_empty() {
-        expand_mb_row(
-            &mut planes[1],
-            mb_y,
-            mb_h,
-            cw,
-            ch,
-            PAD_CHROMA,
-            ROW_PX_CHROMA,
-        );
-    }
-    if !planes[2].is_empty() {
-        expand_mb_row(
-            &mut planes[2],
-            mb_y,
-            mb_h,
-            cw,
-            ch,
-            PAD_CHROMA,
-            ROW_PX_CHROMA,
-        );
+    match planes {
+        PicPlanesMut::Bit8(p8) => {
+            if !p8[0].is_empty() {
+                expand_mb_row(&mut p8[0], mb_y, mb_h, pic_w, pic_h, PAD_LUMA, ROW_PX_LUMA);
+            }
+            let cw = pic_w >> 1;
+            let ch = pic_h >> 1;
+            if !p8[1].is_empty() {
+                expand_mb_row(&mut p8[1], mb_y, mb_h, cw, ch, PAD_CHROMA, ROW_PX_CHROMA);
+            }
+            if !p8[2].is_empty() {
+                expand_mb_row(&mut p8[2], mb_y, mb_h, cw, ch, PAD_CHROMA, ROW_PX_CHROMA);
+            }
+        }
+        PicPlanesMut::Bit16(p16) => {
+            high_bit_depth::expand_mb_row_planes_u16(p16, mb_y, mb_h, pic_w, pic_h);
+        }
     }
 }
 
@@ -1965,15 +2006,16 @@ pub(crate) fn expand_mb_row_planes(
 /// recorded slice parameters (`dq.row_state.mb_slice_idx` -> `slice_params`).
 pub(crate) fn deblock_mb_row_bands(
     dq: &mut DqLayerState,
-    planes: &mut [PlaneBandMut<'_>; 3],
+    planes: &mut PicPlanesMut<'_>,
     meta: &MbMetaRef<'_>,
     mb_y: usize,
+    format: PicFormat,
 ) {
     let mb_w = dq.iMbWidth as usize;
     if mb_w == 0
         || mb_y >= dq.iMbHeight as usize
         || dq.row_state.slice_params.is_empty()
-        || planes[0].is_empty()
+        || planes.is_empty()
     {
         return;
     }
@@ -2003,7 +2045,7 @@ pub(crate) fn deblock_mb_row_bands(
         dq.iMbY = mb_y as i32;
         dq.iMbXyIndex = mb_xy as i32;
         let boundary_flag = DeblockingAvailableNoInterlayer(dq, cur_params.filter_idc as i32);
-        deblock_mb_bands(dq, planes, meta, &mut filter, boundary_flag);
+        deblock_mb_bands(dq, planes, meta, &mut filter, boundary_flag, format);
     }
 
     dq.iMbXyIndex = saved_xy;
@@ -2017,13 +2059,14 @@ pub(crate) fn deblock_mb_row_bands(
 /// Idempotent once `dq.row_state.deblocked_rows >= dq.iMbHeight`.
 pub(crate) fn finalize_frame_deblocking_bands(
     dq: &mut DqLayerState,
-    planes: &mut [PlaneBandMut<'_>; 3],
+    planes: &mut PicPlanesMut<'_>,
     meta: &MbMetaRef<'_>,
+    format: PicFormat,
 ) {
     let mb_w = dq.iMbWidth as usize;
     let mb_h = dq.iMbHeight as usize;
     let total_mbs = mb_w.saturating_mul(mb_h);
-    if total_mbs == 0 || dq.row_state.deblocked_rows >= mb_h || planes[0].is_empty() {
+    if total_mbs == 0 || dq.row_state.deblocked_rows >= mb_h || planes.is_empty() {
         return;
     }
     let start_mb = (dq.row_state.deblocked_rows * mb_w).min(total_mbs);
@@ -2054,7 +2097,7 @@ pub(crate) fn finalize_frame_deblocking_bands(
         dq.iMbY = (mb_xy / mb_w) as i32;
         dq.iMbXyIndex = mb_xy as i32;
         let boundary_flag = DeblockingAvailableNoInterlayer(dq, cur_params.filter_idc as i32);
-        deblock_mb_bands(dq, planes, meta, &mut filter, boundary_flag);
+        deblock_mb_bands(dq, planes, meta, &mut filter, boundary_flag, format);
     }
 
     dq.iMbXyIndex = saved_xy;

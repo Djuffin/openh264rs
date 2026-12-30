@@ -3304,19 +3304,27 @@ pub fn ParseIPCMInfoCabac(
     *pDec.mb_type_mut(iMbXy) = MB_TYPE_INTRA_PCM;
     RestoreCabacDecEngineToBS(&mut *pCtx.sCabacDecEngine, pBsAux);
 
+    let format = pDec.pic().format();
+    let pcm_len = crate::decoder::high_bit_depth::ipcm_byte_len(format);
     let iBytesLeft = pBsAux.cursor.len() as isize - pBsAux.cursor.pos() as isize;
-    if iBytesLeft < 384 {
+    if iBytesLeft < pcm_len as isize {
         return GENERATE_ERROR_NO(ERR_LEVEL_MB_DATA, ERR_CABAC_NO_BS_TO_READ);
     }
     let iPcmStart = pBsAux.cursor.pos();
     if !pCtx.bParseOnly {
-        if let Some(pcm) = pCtx.sRawData.window_from(pBsAux.start)[iPcmStart..].get(..384) {
-            let mut planes = pDec.tail_planes_mut();
-            super::decode_slice::write_ipcm_to_bands(&mut planes, iMbX, iMbY, pcm);
+        if let Some(pcm) = pCtx.sRawData.window_from(pBsAux.start)[iPcmStart..].get(..pcm_len) {
+            let mut planes = pDec.tail_planes_mut_any();
+            crate::decoder::high_bit_depth::write_ipcm_to_planes_any(
+                &mut planes,
+                iMbX,
+                iMbY,
+                pcm,
+                format,
+            );
         }
     }
 
-    pBsAux.cursor.set_pos(iPcmStart + 384);
+    pBsAux.cursor.set_pos(iPcmStart + pcm_len);
 
     // Clause 8.7.2: luma deblocking QPY = 0; chroma deblocking QPC derived from QPY = 0.
     super::decode_slice::set_mb_luma_and_chroma_qp(pCtx, pCurDqLayer, iMbXy, 0);

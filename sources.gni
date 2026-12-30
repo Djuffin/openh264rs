@@ -40,6 +40,7 @@ openh264rs_sources = [
   "src/decoder/frame_job.rs",
   "src/decoder/frontier_buf.rs",
   "src/decoder/get_intra_predictor.rs",
+  "src/decoder/high_bit_depth.rs",
   "src/decoder/manage_dec_ref.rs",
   "src/decoder/mod.rs",
   "src/decoder/mv_pred.rs",

@@ -1259,25 +1259,24 @@ pub fn GetTargetRefListSize(pCtx: &mut SWelsDecoderContext) -> i32 {
 }
 
 pub fn SyncPictureResolutionExt(pCtx: &mut SWelsDecoderContext, iWidth: u32, iHeight: u32) -> i32 {
-    if active_sps(&pCtx.sSpsPpsCtx, pCtx.active_sps).is_some_and(SSps::is_high_bit_depth) {
-        // Temporary guard until M3 adds `Bit16` picture planes and >8-bit scalar kernels.
-        pCtx.pPicBuff = None;
-        pCtx.bHaveGotMemory = false;
-        pCtx.inline_partial = None;
-        pCtx.iErrorCode |= dsBitstreamError;
-        return GENERATE_ERROR_NO(ERR_LEVEL_PARAM_SETS, ERR_INFO_UNSUPPORTED_NON_BASELINE);
-    }
-
     let iPicWidth = (iWidth << 4) as i32;
     let iPicHeight = (iHeight << 4) as i32;
     let iPicBufSize = GetTargetRefListSize(pCtx);
     pCtx.iPicQueueNumber = iPicBufSize;
+    let target_format = active_sps(&pCtx.sSpsPpsCtx, pCtx.active_sps)
+        .map(crate::decoder::progressive_pic::PicFormat::from_sps)
+        .unwrap_or(crate::decoder::progressive_pic::PicFormat::I420_8BIT);
 
     // `WelsRequestMem` (`decoder.cpp`). The caller (`AllocPicBuffOnNewSeqBegin`)
     // has already run `WelsResetRefPic`, so the reference lists are clear of the
     // pool being dropped or reordered here.
-    let size_changed = pCtx.bHaveGotMemory
-        && (iPicWidth != pCtx.iImgWidthInPixel || iPicHeight != pCtx.iImgHeightInPixel);
+    let format_changed = pCtx
+        .pPicBuff
+        .as_deref()
+        .is_some_and(|pool| pool.format() != target_format);
+    let size_changed = (pCtx.bHaveGotMemory
+        && (iPicWidth != pCtx.iImgWidthInPixel || iPicHeight != pCtx.iImgHeightInPixel))
+        || format_changed;
     let prev_next_frame_id = if size_changed {
         let next_id = pCtx.pPicBuff.as_deref().map(|pool| pool.next_frame_id());
         pCtx.pPicBuff = None;
@@ -1293,11 +1292,12 @@ pub fn SyncPictureResolutionExt(pCtx: &mut SWelsDecoderContext, iWidth: u32, iHe
     };
 
     if pCtx.pPicBuff.is_none() {
-        let Some(mut pool) = ProgressivePicPool::try_new(
+        let Some(mut pool) = ProgressivePicPool::try_new_with_format(
             crate::decoder::decoder_context::parse_only(&pCtx.pParam),
             iPicBufSize.max(1) as usize,
             iPicWidth,
             iPicHeight,
+            target_format,
         ) else {
             pCtx.bHaveGotMemory = false;
             pCtx.iErrorCode |= dsOutOfMemory;

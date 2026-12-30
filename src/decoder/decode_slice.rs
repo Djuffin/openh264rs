@@ -33,9 +33,13 @@
 use crate::decoder::bit_stream::BsReader;
 use crate::decoder::decoder_context::{MAX_DPB_COUNT, RECON_COEFF_BATCH, SliceCtx};
 use crate::decoder::frame_job::SliceRefBindings;
-use crate::decoder::progressive_pic::{MbMetaRef, PicWriter, mc_needed_rows};
+use crate::decoder::high_bit_depth;
+use crate::decoder::progressive_pic::{MbMetaRef, PicFormat, PicWriter, mc_needed_rows};
 use crate::safe::bits::BsCursor;
-use crate::safe::plane::{PlaneBandMut, PlaneCursor, PlaneCursorMut, YuvPlaneBands};
+use crate::safe::plane::{
+    PlaneBandMut, PlaneBandMut16, PlaneCursor, PlaneCursor16, PlaneCursorMut, PlaneCursorMut16,
+    YuvPlaneBands, YuvPlaneBands16,
+};
 
 // ============================================================================
 // Constants & Error Codes
@@ -58,7 +62,6 @@ pub use crate::common::wels_common_defs::{
     MB_TYPE_INTRA8x8, MB_TYPE_INTRA16x16, MB_TYPE_L0, MB_TYPE_L1, MB_TYPE_P0L0, MB_TYPE_P0L1,
     MB_TYPE_P1L0, MB_TYPE_P1L1, MB_TYPE_SKIP,
 };
-pub const I_PCM_MB_SIZE_IN_BYTE: usize = 16 * 16 + 2 * (8 * 8);
 
 pub const SUB_MB_TYPE_8x8: u32 = 0x00000001;
 pub const SUB_MB_TYPE_8x4: u32 = 0x00000002;
@@ -792,7 +795,7 @@ pub fn WelsMbInterSampleConstruction(
         }
     }
 
-    if cbp_chroma != 0 {
+    if cbp_chroma != 0 && ctx.uiChromaFormatIdc() != 0 {
         if let Some(idct4x4) = ctx.pIdctFourResAddPredFunc {
             for (plane, (coeff, nz)) in [(256usize, 16usize), (320, 18)].into_iter().enumerate() {
                 if let (Some(rs), Some(nzc)) = (
@@ -2743,6 +2746,9 @@ pub fn RecI4x4Chroma(
     pDqLayer: &mut DqLayerState,
     tcoeff: &[i16; 384],
 ) -> i32 {
+    if pCtx.uiChromaFormatIdc() == 0 {
+        return ERR_NONE;
+    }
     let iChromaPredMode = *pDqLayer.grid.chroma_pred_mode.get(iMBXY as usize) as usize;
     let (mb_x, mb_y) = (pDqLayer.iMbX as isize, pDqLayer.iMbY as isize);
 
@@ -2863,12 +2869,14 @@ pub fn RecI16x16Mb(
         }
     }
 
-    if let Some(chroma_func) = pCtx.pGetIChromaPredFunc[iChromaPredMode] {
-        chroma_func(&mut dst_planes[1].cursor_mut(mb_x << 3, mb_y << 3));
-        chroma_func(&mut dst_planes[2].cursor_mut(mb_x << 3, mb_y << 3));
-    }
+    if pCtx.uiChromaFormatIdc() != 0 {
+        if let Some(chroma_func) = pCtx.pGetIChromaPredFunc[iChromaPredMode] {
+            chroma_func(&mut dst_planes[1].cursor_mut(mb_x << 3, mb_y << 3));
+            chroma_func(&mut dst_planes[2].cursor_mut(mb_x << 3, mb_y << 3));
+        }
 
-    RecChroma(iMBXY, pCtx, dst_planes, pDqLayer, tcoeff);
+        RecChroma(iMBXY, pCtx, dst_planes, pDqLayer, tcoeff);
+    }
     ERR_NONE
 }
 
@@ -3132,14 +3140,15 @@ fn advance_inline_rows(
     is_ref_nal: bool,
     allow_progressive_publish: bool,
 ) {
+    let format = pDec.pic().format();
     let row_limit = max_inline_deblock_row.min(mb_h);
     while dq.row_state.deblocked_rows < row_limit
         && recon_end_mb >= (dq.row_state.deblocked_rows + 2).saturating_mul(mb_w)
     {
         let row = dq.row_state.deblocked_rows;
         if !(filter_idc == 1 && dq.row_state.slice_params.len() == 1) {
-            let (mut planes, meta) = pDec.tail_planes_and_all_mb_meta();
-            deblock_mb_row_bands(dq, &mut planes, &meta, row);
+            let (mut planes, meta) = pDec.tail_planes_and_all_mb_meta_any();
+            deblock_mb_row_bands(dq, &mut planes, &meta, row, format);
         }
         dq.row_state.deblocked_rows = row + 1;
     }
@@ -3149,7 +3158,7 @@ fn advance_inline_rows(
     if is_ref_nal && dim_w == pic_w && dim_h == pic_h {
         while dq.row_state.deblocked_rows >= dq.row_state.padded_rows + 2 {
             let row = dq.row_state.padded_rows;
-            let mut planes = pDec.tail_planes_mut();
+            let mut planes = pDec.tail_planes_mut_any();
             expand_mb_row_planes(&mut planes, row, mb_h, pic_w, pic_h);
             dq.row_state.padded_rows = row + 1;
         }
@@ -3191,35 +3200,11 @@ fn should_record_ref_pics(
 // Entropy Slice Decoding (CAVLC / CABAC Dispatch)
 // ============================================================================
 
-/// Copy an I_PCM macroblock's 384 raw bytes (256 luma + 64 Cb + 64 Cr)
-/// into macroblock `(mb_x, mb_y)` of the three destination picture bands.
-pub(crate) fn write_ipcm_to_bands(
-    planes: &mut [PlaneBandMut<'_>; 3],
-    mb_x: i32,
-    mb_y: i32,
-    pcm: &[u8],
-) {
-    debug_assert!(pcm.len() >= 384);
-    let mut c_y = planes[0].cursor_mut((mb_x as isize) << 4, (mb_y as isize) << 4);
-    for r in 0..16 {
-        c_y.row_mut(r as isize, 0, 16)
-            .copy_from_slice(&pcm[r * 16..][..16]);
-    }
-    let [_, cb, cr] = planes;
-    let (mut c_cb, mut c_cr) =
-        PlaneBandMut::cursor_mut_pair(cb, cr, (mb_x as isize) << 3, (mb_y as isize) << 3);
-    for r in 0..8 {
-        c_cb.row_mut(r as isize, 0, 8)
-            .copy_from_slice(&pcm[256 + r * 8..][..8]);
-        c_cr.row_mut(r as isize, 0, 8)
-            .copy_from_slice(&pcm[320 + r * 8..][..8]);
-    }
-}
-
 /// Copy an I_PCM macroblock's raw samples from the bitstream into the decoded
-/// picture and update QP/NZC state. Shared by the I- and P-slice CAVLC paths.
+/// picture and update QP/NZC state. Shared by the I-, P-, and B-slice CAVLC paths.
 /// Matches the `25 == uiMbType` branch of `WelsActualDecodeMbCavlcISlice` /
-/// `WelsActualDecodeMbCavlcPSlice` in `decode_slice.cpp`.
+/// `WelsActualDecodeMbCavlcPSlice` in `decode_slice.cpp`, extended to >8-bit and
+/// 4:0:0 monochrome payloads via `high_bit_depth::write_ipcm_to_planes_any`.
 fn DecodeMbCavlcPcm(
     pCtx: &mut SliceCtx<'_>,
     buf: &[u8],
@@ -3238,27 +3223,29 @@ fn DecodeMbCavlcPcm(
 
         // step 1: locate the bit-stream position (must align to an integer byte).
         let pcm_start = pBs.pos() as isize - iIndex as isize;
+        let format = pDec.pic().format();
+        let pcm_len = high_bit_depth::ipcm_byte_len(format);
 
-        // bounds check: I_PCM copies I_PCM_MB_SIZE_IN_BYTE (256 luma + 128 chroma) bytes
-        // directly from the bitstream buffer; reject when fewer bytes remain to avoid
-        // an out-of-bounds read (mirrors ParseIPCMInfoCabac).
-        if pcm_start < 0 || (pBs.len() as isize - pcm_start) < I_PCM_MB_SIZE_IN_BYTE as isize {
+        // bounds check: I_PCM copies raw bit-packed samples directly from the
+        // bitstream buffer; reject when fewer bytes remain to avoid an
+        // out-of-bounds read (mirrors ParseIPCMInfoCabac).
+        if pcm_start < 0 || (pBs.len() as isize - pcm_start) < pcm_len as isize {
             return GENERATE_ERROR_NO(ERR_LEVEL_MB_DATA, ERR_INFO_BS_INCOMPLETE);
         }
 
         let iPcmStart = pcm_start as usize;
         pBs.set_pos(iPcmStart);
 
-        // step 2: copy pixels from the bit-stream into the decoded picture.
+        // step 2: unpack pixels from the bit-stream into the decoded picture.
         let bParseOnly = pCtx.bParseOnly;
         if !bParseOnly {
-            if let Some(pcm) = buf.get(iPcmStart..iPcmStart + 384) {
-                let mut planes = pDec.tail_planes_mut();
-                write_ipcm_to_bands(&mut planes, iMbX, iMbY, pcm);
+            if let Some(pcm) = buf.get(iPcmStart..iPcmStart + pcm_len) {
+                let mut planes = pDec.tail_planes_mut_any();
+                high_bit_depth::write_ipcm_to_planes_any(&mut planes, iMbX, iMbY, pcm, format);
             }
         }
 
-        pBs.set_pos(iPcmStart + 384);
+        pBs.set_pos(iPcmStart + pcm_len);
 
         // step 3: update QP and non-zero counts (Rec. 9.2.1: for PCM, nzc = 16).
         // Clause 8.7.2: luma deblocking QPY = 0; chroma deblocking QPC derived from QPY = 0.
@@ -6213,6 +6200,1848 @@ pub(crate) fn decode_slice_worker<'a>(
                 &mut slice_recon_end_mb,
             );
             advance_inline_rows(pCurDqLayer, pDec, slice_recon_end_mb);
+        }
+        finish_ref_pic_dirty(pCurDqLayer, ref_written_end);
+    }
+
+    ERR_NONE
+}
+
+// ============================================================================
+// High-Bit-Depth (>8-bit, u16/i32) Slice Reconstruction & Worker
+// ============================================================================
+
+/// 768-byte stack-local scratchpad for the LIST_1 hypothesis in >8-bit B-slice
+/// bi-prediction, keeping the 8-bit `DqLayerState` layout untouched.
+struct BiPredScratch16 {
+    y: [u16; 16 * 16],
+    u: [u16; 8 * 8],
+    v: [u16; 8 * 8],
+}
+
+impl BiPredScratch16 {
+    #[inline]
+    const fn new() -> Self {
+        Self {
+            y: [0; 16 * 16],
+            u: [0; 8 * 8],
+            v: [0; 8 * 8],
+        }
+    }
+
+    #[inline(always)]
+    fn cursor_y(&self) -> PlaneCursor16<'_> {
+        PlaneCursor16::new(&self.y, 0, 16)
+    }
+
+    #[inline(always)]
+    fn cursor_u(&self) -> PlaneCursor16<'_> {
+        PlaneCursor16::new(&self.u, 0, 8)
+    }
+
+    #[inline(always)]
+    fn cursor_v(&self) -> PlaneCursor16<'_> {
+        PlaneCursor16::new(&self.v, 0, 8)
+    }
+
+    #[inline(always)]
+    fn cursor_y_mut(&mut self) -> PlaneCursorMut16<'_> {
+        PlaneCursorMut16::new(&mut self.y, 0, 16)
+    }
+
+    #[inline(always)]
+    fn cursors_uv_mut(&mut self) -> (PlaneCursorMut16<'_>, PlaneCursorMut16<'_>) {
+        (
+            PlaneCursorMut16::new(&mut self.u, 0, 8),
+            PlaneCursorMut16::new(&mut self.v, 0, 8),
+        )
+    }
+}
+
+/// Pre-resolved 16-bit reference plane status hoisted once per reconstruction batch.
+#[derive(Clone, Copy)]
+enum BatchRef16<'a> {
+    Missing,
+    Failed,
+    Ready(YuvPlaneBands16<'a>),
+}
+
+/// 16-bit mirror of [`BatchRefPlanes`] for >8-bit slices.
+struct BatchRefPlanes16<'a> {
+    refs: [[BatchRef16<'a>; MAX_DPB_COUNT]; LIST_A],
+    complete_mask: [u32; LIST_A],
+}
+
+impl<'a> BatchRefPlanes16<'a> {
+    #[inline]
+    const fn empty() -> Self {
+        Self {
+            refs: [[BatchRef16::Missing; MAX_DPB_COUNT]; LIST_A],
+            complete_mask: [0; LIST_A],
+        }
+    }
+
+    #[inline(never)]
+    fn fill_cached_full(&mut self, pRefs: &'a SliceRefBindings, is_p: bool, is_b: bool) {
+        let active_lists = if is_b {
+            LIST_A
+        } else if is_p {
+            1
+        } else {
+            0
+        };
+        for list in 0..active_lists {
+            let count = (pRefs.active_counts[list] as usize).min(MAX_DPB_COUNT);
+            for idx in 0..count {
+                let bit = 1u32 << idx;
+                if (self.complete_mask[list] & bit) != 0 {
+                    continue;
+                }
+                self.complete_mask[list] |= bit;
+                if let Some(reader) = &pRefs.ref_list[list][idx]
+                    && reader.has_planes()
+                {
+                    if let Some(bands) = reader.cached_full_plane_bands_u16() {
+                        self.refs[list][idx] =
+                            BatchRef16::Ready(YuvPlaneBands16::from_bands(bands));
+                    } else {
+                        let mb_h = reader.pic().mb_dims().mb_height();
+                        self.refs[list][idx] = match reader.wait_and_planes_u16(mb_h) {
+                            Ok((_, bands)) => BatchRef16::Ready(YuvPlaneBands16::from_bands(bands)),
+                            Err(_) => BatchRef16::Failed,
+                        };
+                    }
+                } else {
+                    self.refs[list][idx] = BatchRef16::Missing;
+                }
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn update_for_batch(
+        &mut self,
+        pRefs: &'a SliceRefBindings,
+        req_rows: &[[u16; MAX_DPB_COUNT]; LIST_A],
+        in_flight_mask: &[u32; LIST_A],
+        is_p: bool,
+        is_b: bool,
+    ) {
+        let active_lists = if is_b {
+            LIST_A
+        } else if is_p {
+            1
+        } else {
+            0
+        };
+        for list in 0..active_lists {
+            let count = (pRefs.active_counts[list] as usize).min(MAX_DPB_COUNT);
+            let mask = in_flight_mask[list];
+            for idx in 0..count {
+                let bit = 1u32 << idx;
+                if (self.complete_mask[list] & bit) != 0 {
+                    continue;
+                }
+                let Some(reader) = &pRefs.ref_list[list][idx] else {
+                    self.refs[list][idx] = BatchRef16::Missing;
+                    self.complete_mask[list] |= bit;
+                    continue;
+                };
+                if !reader.has_planes() {
+                    self.refs[list][idx] = BatchRef16::Missing;
+                    self.complete_mask[list] |= bit;
+                    continue;
+                }
+                if (mask & bit) == 0 {
+                    if let Some(bands) = reader.cached_full_plane_bands_u16() {
+                        self.refs[list][idx] =
+                            BatchRef16::Ready(YuvPlaneBands16::from_bands(bands));
+                    } else {
+                        self.refs[list][idx] = BatchRef16::Missing;
+                    }
+                    self.complete_mask[list] |= bit;
+                    continue;
+                }
+                let need = req_rows[list][idx] as usize;
+                if need == 0 {
+                    self.refs[list][idx] = BatchRef16::Missing;
+                    continue;
+                }
+                if let Some(bands) = reader.cached_full_plane_bands_u16() {
+                    self.refs[list][idx] = BatchRef16::Ready(YuvPlaneBands16::from_bands(bands));
+                    self.complete_mask[list] |= bit;
+                } else {
+                    self.refs[list][idx] = match reader.wait_and_planes_u16(need) {
+                        Ok((ready, bands)) => {
+                            if ready == reader.pic().mb_dims().mb_height() {
+                                self.complete_mask[list] |= bit;
+                            }
+                            BatchRef16::Ready(YuvPlaneBands16::from_bands(bands))
+                        }
+                        Err(_) => {
+                            self.complete_mask[list] |= bit;
+                            BatchRef16::Failed
+                        }
+                    };
+                }
+            }
+        }
+    }
+}
+
+#[inline(always)]
+fn resolve_batch_ref_u16<'a>(
+    batch_refs: &'a BatchRefPlanes16<'a>,
+    listIdx: usize,
+    iRefIdx: i8,
+) -> Result<&'a YuvPlaneBands16<'a>, McError> {
+    if iRefIdx < 0 || listIdx >= LIST_A || (iRefIdx as usize) >= MAX_DPB_COUNT {
+        return Err(McError::Code(ref_pic_lost()));
+    }
+    match &batch_refs.refs[listIdx][iRefIdx as usize] {
+        BatchRef16::Ready(bands) => Ok(bands),
+        BatchRef16::Failed => Err(McError::RefFailed),
+        BatchRef16::Missing => Err(McError::Code(ref_pic_lost())),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn base_mc_batch_u16(
+    geom: McGeom,
+    src_bands: &YuvPlaneBands16<'_>,
+    dst_planes: &mut [PlaneBandMut16<'_>; 3],
+    at: McDst,
+    off: McOff,
+    w: usize,
+    h: usize,
+    iMVs: [i16; 2],
+    format: PicFormat,
+) {
+    let ((sx_luma, sy_luma), (sx_chroma, sy_chroma), (mvx, mvy)) = clip_mc_mv(geom, off, iMVs);
+    let (src_y, src_u, src_v) = src_bands.cursors(sx_luma, sy_luma, sx_chroma, sy_chroma);
+    let (dlx, dly) = at.luma();
+    let max_y = (1u16 << format.bit_depth_luma) - 1;
+    high_bit_depth::mc_luma_u16(
+        &src_y,
+        &mut dst_planes[0].cursor_mut(dlx, dly),
+        w,
+        h,
+        mvx,
+        mvy,
+        max_y,
+    );
+    if !format.is_monochrome() {
+        let (dcx, dcy) = at.chroma();
+        let (cw, ch) = (w >> 1, h >> 1);
+        let [_, du_band, dv_band] = dst_planes;
+        let (mut du, mut dv) = PlaneBandMut16::cursor_mut_pair(du_band, dv_band, dcx, dcy);
+        high_bit_depth::mc_chroma_u16(&src_u, &mut du, cw, ch, mvx, mvy);
+        high_bit_depth::mc_chroma_u16(&src_v, &mut dv, cw, ch, mvx, mvy);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn weight_prediction_bands_u16(
+    pwt: Option<&SPredWeightTable>,
+    dst_planes: &mut [PlaneBandMut16<'_>; 3],
+    at: McDst,
+    w: usize,
+    h: usize,
+    listIdx: usize,
+    iRefIdx: i32,
+    format: PicFormat,
+) {
+    let Some(pwt) = pwt.filter(|_| iRefIdx >= 0) else {
+        return;
+    };
+    let ref_idx = iRefIdx as usize;
+    let (dlx, dly) = at.luma();
+    high_bit_depth::weight_in_place_u16(
+        &mut dst_planes[0].cursor_mut(dlx, dly),
+        w,
+        h,
+        pwt.uiLumaLog2WeightDenom as i32,
+        pwt.sPredList[listIdx].iLumaWeight[ref_idx],
+        pwt.sPredList[listIdx].iLumaOffset[ref_idx],
+        format.bit_depth_luma,
+    );
+    if !format.is_monochrome() {
+        let (dcx, dcy) = at.chroma();
+        let (cw, ch) = (w >> 1, h >> 1);
+        let chroma_ld = pwt.uiChromaLog2WeightDenom as i32;
+        for plane in 0..2usize {
+            high_bit_depth::weight_in_place_u16(
+                &mut dst_planes[plane + 1].cursor_mut(dcx, dcy),
+                cw,
+                ch,
+                chroma_ld,
+                pwt.sPredList[listIdx].iChromaWeight[ref_idx][plane],
+                pwt.sPredList[listIdx].iChromaOffset[ref_idx][plane],
+                format.bit_depth_chroma,
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bi_weight_prediction_bands_u16(
+    pwt: Option<&SPredWeightTable>,
+    dst_planes: &mut [PlaneBandMut16<'_>; 3],
+    at: McDst,
+    tmp: &BiPredScratch16,
+    w: usize,
+    h: usize,
+    iRefIdx1: i32,
+    iRefIdx2: i32,
+    bWeightedBipredIdcIs1: bool,
+    format: PicFormat,
+) {
+    let Some(pwt) = pwt else {
+        return;
+    };
+    let r1 = iRefIdx1 as usize;
+    let r2 = iRefIdx2 as usize;
+    let luma_ld = pwt.uiLumaLog2WeightDenom as i32;
+    let chroma_ld = pwt.uiChromaLog2WeightDenom as i32;
+    let (dlx, dly) = at.luma();
+    let (dcx, dcy) = at.chroma();
+    let (cw, ch) = (w >> 1, h >> 1);
+    let [py, pu, pv] = dst_planes;
+    if !bWeightedBipredIdcIs1 {
+        let w0 = pwt.iImplicitWeight[r1][r2];
+        let w1 = 64 - w0;
+        if w0 == 32 && luma_ld == 5 && chroma_ld == 5 {
+            high_bit_depth::pixel_avg_in_place_u16(
+                &mut py.cursor_mut(dlx, dly),
+                &tmp.cursor_y(),
+                w,
+                h,
+            );
+            if !format.is_monochrome() {
+                let (mut cu, mut cv) = PlaneBandMut16::cursor_mut_pair(pu, pv, dcx, dcy);
+                high_bit_depth::pixel_avg_in_place_u16(&mut cu, &tmp.cursor_u(), cw, ch);
+                high_bit_depth::pixel_avg_in_place_u16(&mut cv, &tmp.cursor_v(), cw, ch);
+            }
+        } else {
+            high_bit_depth::bi_weight_in_place_u16(
+                &mut py.cursor_mut(dlx, dly),
+                &tmp.cursor_y(),
+                w,
+                h,
+                luma_ld,
+                w0,
+                0,
+                w1,
+                0,
+                format.bit_depth_luma,
+            );
+            if !format.is_monochrome() {
+                let (mut cu, mut cv) = PlaneBandMut16::cursor_mut_pair(pu, pv, dcx, dcy);
+                high_bit_depth::bi_weight_in_place_u16(
+                    &mut cu,
+                    &tmp.cursor_u(),
+                    cw,
+                    ch,
+                    chroma_ld,
+                    w0,
+                    0,
+                    w1,
+                    0,
+                    format.bit_depth_chroma,
+                );
+                high_bit_depth::bi_weight_in_place_u16(
+                    &mut cv,
+                    &tmp.cursor_v(),
+                    cw,
+                    ch,
+                    chroma_ld,
+                    w0,
+                    0,
+                    w1,
+                    0,
+                    format.bit_depth_chroma,
+                );
+            }
+        }
+        return;
+    }
+
+    high_bit_depth::bi_weight_in_place_u16(
+        &mut py.cursor_mut(dlx, dly),
+        &tmp.cursor_y(),
+        w,
+        h,
+        luma_ld,
+        pwt.sPredList[LIST_0].iLumaWeight[r1],
+        pwt.sPredList[LIST_0].iLumaOffset[r1],
+        pwt.sPredList[LIST_1].iLumaWeight[r2],
+        pwt.sPredList[LIST_1].iLumaOffset[r2],
+        format.bit_depth_luma,
+    );
+    if !format.is_monochrome() {
+        let (mut cu, mut cv) = PlaneBandMut16::cursor_mut_pair(pu, pv, dcx, dcy);
+        high_bit_depth::bi_weight_in_place_u16(
+            &mut cu,
+            &tmp.cursor_u(),
+            cw,
+            ch,
+            chroma_ld,
+            pwt.sPredList[LIST_0].iChromaWeight[r1][0],
+            pwt.sPredList[LIST_0].iChromaOffset[r1][0],
+            pwt.sPredList[LIST_1].iChromaWeight[r2][0],
+            pwt.sPredList[LIST_1].iChromaOffset[r2][0],
+            format.bit_depth_chroma,
+        );
+        high_bit_depth::bi_weight_in_place_u16(
+            &mut cv,
+            &tmp.cursor_v(),
+            cw,
+            ch,
+            chroma_ld,
+            pwt.sPredList[LIST_0].iChromaWeight[r1][1],
+            pwt.sPredList[LIST_0].iChromaOffset[r1][1],
+            pwt.sPredList[LIST_1].iChromaWeight[r2][1],
+            pwt.sPredList[LIST_1].iChromaOffset[r2][1],
+            format.bit_depth_chroma,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn base_mc_bipred_batch_u16(
+    src_bands: &YuvPlaneBands16<'_>,
+    dst_planes: &mut [PlaneBandMut16<'_>; 3],
+    at: McDst,
+    scratch: &mut BiPredScratch16,
+    mode: &BiPredMode<'_>,
+    off: McOff,
+    w: usize,
+    h: usize,
+    refs_mv: BiPredRefsMv,
+    format: PicFormat,
+) {
+    let ((sx_luma, sy_luma), (sx_chroma, sy_chroma), (mvx, mvy)) =
+        clip_mc_mv(mode.geom, off, refs_mv.mv);
+    let (src_y, src_u, src_v) = src_bands.cursors(sx_luma, sy_luma, sx_chroma, sy_chroma);
+    let max_y = (1u16 << format.bit_depth_luma) - 1;
+    let (cw, ch) = (w >> 1, h >> 1);
+    high_bit_depth::mc_luma_u16(&src_y, &mut scratch.cursor_y_mut(), w, h, mvx, mvy, max_y);
+    if !format.is_monochrome() {
+        let (mut su, mut sv) = scratch.cursors_uv_mut();
+        high_bit_depth::mc_chroma_u16(&src_u, &mut su, cw, ch, mvx, mvy);
+        high_bit_depth::mc_chroma_u16(&src_v, &mut sv, cw, ch, mvx, mvy);
+    }
+    if mode.is_equal_avg(refs_mv.r0, refs_mv.r1) {
+        let (dlx, dly) = at.luma();
+        high_bit_depth::pixel_avg_in_place_u16(
+            &mut dst_planes[0].cursor_mut(dlx, dly),
+            &scratch.cursor_y(),
+            w,
+            h,
+        );
+        if !format.is_monochrome() {
+            let (dcx, dcy) = at.chroma();
+            let [_, pu, pv] = dst_planes;
+            let (mut cu, mut cv) = PlaneBandMut16::cursor_mut_pair(pu, pv, dcx, dcy);
+            high_bit_depth::pixel_avg_in_place_u16(&mut cu, &scratch.cursor_u(), cw, ch);
+            high_bit_depth::pixel_avg_in_place_u16(&mut cv, &scratch.cursor_v(), cw, ch);
+        }
+    } else {
+        bi_weight_prediction_bands_u16(
+            mode.pwt,
+            dst_planes,
+            at,
+            scratch,
+            w,
+            h,
+            refs_mv.r0 as i32,
+            refs_mv.r1 as i32,
+            mode.idc_is_1,
+            format,
+        );
+    }
+}
+
+fn get_inter_pred_u16(
+    batch_refs: &BatchRefPlanes16<'_>,
+    dst_planes: &mut [PlaneBandMut16<'_>; 3],
+    meta: &MbMetaRef<'_>,
+    pCurDqLayer: &mut DqLayerState,
+    format: PicFormat,
+) -> Result<(), McError> {
+    let iMBXY = pCurDqLayer.iMbXyIndex as usize;
+    let iMBType = meta.mb_type[iMBXY];
+    let iMBOffsetX = pCurDqLayer.iMbX << 4;
+    let iMBOffsetY = pCurDqLayer.iMbY << 4;
+    let sh = &pCurDqLayer
+        .sLayerInfo
+        .sSliceInLayer
+        .sSliceHeaderExt
+        .sSliceHeader;
+    let geom = McGeom {
+        w: sh.iMbWidth << 4,
+        h: sh.iMbHeight << 4,
+    };
+    let pwt = pCurDqLayer.sPredWeightTable.as_ref();
+    let bWeight = pCurDqLayer.bUseWeightPredictionFlag;
+    let mb = McDst::mb(pCurDqLayer.iMbX, pCurDqLayer.iMbY);
+
+    let mc = |dst_planes: &mut [PlaneBandMut16<'_>; 3],
+              at: McDst,
+              iref: i8,
+              x: i32,
+              y: i32,
+              w: usize,
+              h: usize,
+              mvs: [i16; 2]|
+     -> Result<(), McError> {
+        let src = resolve_batch_ref_u16(batch_refs, LIST_0, iref)?;
+        base_mc_batch_u16(geom, src, dst_planes, at, McOff { x, y }, w, h, mvs, format);
+        if bWeight {
+            weight_prediction_bands_u16(pwt, dst_planes, at, w, h, LIST_0, iref as i32, format);
+        }
+        Ok(())
+    };
+
+    match iMBType {
+        MB_TYPE_SKIP | MB_TYPE_16x16 => {
+            let mv0 = meta.mv[0][iMBXY][0];
+            let ref0 = meta.ref_index[0][iMBXY][0];
+            mc(dst_planes, mb, ref0, iMBOffsetX, iMBOffsetY, 16, 16, mv0)?;
+        }
+        MB_TYPE_16x8 => {
+            let mvs = &meta.mv[0][iMBXY];
+            let refs = &meta.ref_index[0][iMBXY];
+            mc(dst_planes, mb, refs[0], iMBOffsetX, iMBOffsetY, 16, 8, mvs[0])?;
+            mc(
+                dst_planes,
+                mb.blk(0, 8),
+                refs[8],
+                iMBOffsetX,
+                iMBOffsetY + 8,
+                16,
+                8,
+                mvs[8],
+            )?;
+        }
+        MB_TYPE_8x16 => {
+            let mvs = &meta.mv[0][iMBXY];
+            let refs = &meta.ref_index[0][iMBXY];
+            mc(dst_planes, mb, refs[0], iMBOffsetX, iMBOffsetY, 8, 16, mvs[0])?;
+            mc(
+                dst_planes,
+                mb.blk(8, 0),
+                refs[2],
+                iMBOffsetX + 8,
+                iMBOffsetY,
+                8,
+                16,
+                mvs[2],
+            )?;
+        }
+        MB_TYPE_8x8 | MB_TYPE_8x8_REF0 => {
+            let mv_mb = &meta.mv[0][iMBXY];
+            let ref_mb = &meta.ref_index[0][iMBXY];
+            let pSubMbType = *pCurDqLayer.grid.sub_mb_type.get(iMBXY);
+            for i in 0..4usize {
+                let iSubMBType = pSubMbType[i];
+                let iBlk8X = ((i & 1) << 3) as i32;
+                let iBlk8Y = ((i >> 1) << 3) as i32;
+                let iXOffset = iMBOffsetX + iBlk8X;
+                let iYOffset = iMBOffsetY + iBlk8Y;
+                let iIIdx = ((i >> 1) << 3) + ((i & 1) << 1);
+                let iRefIndex = ref_mb[iIIdx];
+                let blk8 = mb.blk(iBlk8X as isize, iBlk8Y as isize);
+
+                match iSubMBType {
+                    SUB_MB_TYPE_8x8 => {
+                        mc(dst_planes, blk8, iRefIndex, iXOffset, iYOffset, 8, 8, mv_mb[iIIdx])?;
+                    }
+                    SUB_MB_TYPE_8x4 => {
+                        mc(dst_planes, blk8, iRefIndex, iXOffset, iYOffset, 8, 4, mv_mb[iIIdx])?;
+                        mc(
+                            dst_planes,
+                            blk8.blk(0, 4),
+                            iRefIndex,
+                            iXOffset,
+                            iYOffset + 4,
+                            8,
+                            4,
+                            mv_mb[iIIdx + 4],
+                        )?;
+                    }
+                    SUB_MB_TYPE_4x8 => {
+                        mc(dst_planes, blk8, iRefIndex, iXOffset, iYOffset, 4, 8, mv_mb[iIIdx])?;
+                        mc(
+                            dst_planes,
+                            blk8.blk(4, 0),
+                            iRefIndex,
+                            iXOffset + 4,
+                            iYOffset,
+                            4,
+                            8,
+                            mv_mb[iIIdx + 1],
+                        )?;
+                    }
+                    SUB_MB_TYPE_4x4 => {
+                        for j in 0..4usize {
+                            let iJIdx = ((j >> 1) << 2) + (j & 1);
+                            let iBlk4X = ((j & 1) << 2) as i32;
+                            let iBlk4Y = ((j >> 1) << 2) as i32;
+                            mc(
+                                dst_planes,
+                                blk8.blk(iBlk4X as isize, iBlk4Y as isize),
+                                iRefIndex,
+                                iXOffset + iBlk4X,
+                                iYOffset + iBlk4Y,
+                                4,
+                                4,
+                                mv_mb[iIIdx + iJIdx],
+                            )?;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn get_inter_b_pred_u16(
+    batch_refs: &BatchRefPlanes16<'_>,
+    dst_planes: &mut [PlaneBandMut16<'_>; 3],
+    meta: &MbMetaRef<'_>,
+    pCurDqLayer: &mut DqLayerState,
+    scratch: &mut BiPredScratch16,
+    bWeightedBipredIdcIs1: bool,
+    format: PicFormat,
+) -> Result<(), McError> {
+    let iMBXY = pCurDqLayer.iMbXyIndex as usize;
+    let iMBType = meta.mb_type[iMBXY];
+    let iMBOffsetX = pCurDqLayer.iMbX << 4;
+    let iMBOffsetY = pCurDqLayer.iMbY << 4;
+    let sh = &pCurDqLayer
+        .sLayerInfo
+        .sSliceInLayer
+        .sSliceHeaderExt
+        .sSliceHeader;
+    let geom = McGeom {
+        w: sh.iMbWidth << 4,
+        h: sh.iMbHeight << 4,
+    };
+    let pwt = pCurDqLayer.sPredWeightTable.as_ref();
+    let bi_mode = BiPredMode {
+        geom,
+        pwt,
+        use_weighted: pCurDqLayer.bUseWeightedBiPredIdc,
+        idc_is_1: bWeightedBipredIdcIs1,
+    };
+    let mb = McDst::mb(pCurDqLayer.iMbX, pCurDqLayer.iMbY);
+
+    let mc_uni = |dst_planes: &mut [PlaneBandMut16<'_>; 3],
+                  at: McDst,
+                  list: usize,
+                  iref: i8,
+                  x: i32,
+                  y: i32,
+                  w: usize,
+                  h: usize,
+                  mvs: [i16; 2]|
+     -> Result<(), McError> {
+        let src = resolve_batch_ref_u16(batch_refs, list, iref)?;
+        base_mc_batch_u16(geom, src, dst_planes, at, McOff { x, y }, w, h, mvs, format);
+        if bWeightedBipredIdcIs1 {
+            weight_prediction_bands_u16(pwt, dst_planes, at, w, h, list, iref as i32, format);
+        }
+        Ok(())
+    };
+
+    let mc_bi = |dst_planes: &mut [PlaneBandMut16<'_>; 3],
+                 scratch: &mut BiPredScratch16,
+                 at: McDst,
+                 r0: i8,
+                 r1: i8,
+                 x: i32,
+                 y: i32,
+                 w: usize,
+                 h: usize,
+                 mv0: [i16; 2],
+                 mv1: [i16; 2]|
+     -> Result<(), McError> {
+        let src0 = resolve_batch_ref_u16(batch_refs, LIST_0, r0)?;
+        base_mc_batch_u16(geom, src0, dst_planes, at, McOff { x, y }, w, h, mv0, format);
+        let src1 = resolve_batch_ref_u16(batch_refs, LIST_1, r1)?;
+        base_mc_bipred_batch_u16(
+            src1,
+            dst_planes,
+            at,
+            scratch,
+            &bi_mode,
+            McOff { x, y },
+            w,
+            h,
+            BiPredRefsMv { mv: mv1, r0, r1 },
+            format,
+        );
+        Ok(())
+    };
+
+    if IS_INTER_16x16(iMBType) {
+        if IS_TYPE_L0(iMBType) && IS_TYPE_L1(iMBType) {
+            mc_bi(
+                dst_planes,
+                scratch,
+                mb,
+                meta.ref_index[LIST_0][iMBXY][0],
+                meta.ref_index[LIST_1][iMBXY][0],
+                iMBOffsetX,
+                iMBOffsetY,
+                16,
+                16,
+                meta.mv[LIST_0][iMBXY][0],
+                meta.mv[LIST_1][iMBXY][0],
+            )?;
+        } else {
+            let listIdx = if (iMBType & MB_TYPE_P0L0) != 0 {
+                LIST_0
+            } else {
+                LIST_1
+            };
+            mc_uni(
+                dst_planes,
+                mb,
+                listIdx,
+                meta.ref_index[listIdx][iMBXY][0],
+                iMBOffsetX,
+                iMBOffsetY,
+                16,
+                16,
+                meta.mv[listIdx][iMBXY][0],
+            )?;
+        }
+    } else if IS_INTER_16x8(iMBType) {
+        let mv0 = [meta.mv[LIST_0][iMBXY][0], meta.mv[LIST_0][iMBXY][8]];
+        let mv1 = [meta.mv[LIST_1][iMBXY][0], meta.mv[LIST_1][iMBXY][8]];
+        let rf0 = [
+            meta.ref_index[LIST_0][iMBXY][0],
+            meta.ref_index[LIST_0][iMBXY][8],
+        ];
+        let rf1 = [
+            meta.ref_index[LIST_1][iMBXY][0],
+            meta.ref_index[LIST_1][iMBXY][8],
+        ];
+        for i in 0..2usize {
+            let at = mb.blk(0, (i as isize) << 3);
+            let y = iMBOffsetY + ((i as i32) << 3);
+            let bL0 = IS_DIR(iMBType, i, LIST_0);
+            let bL1 = IS_DIR(iMBType, i, LIST_1);
+            if bL0 && bL1 {
+                mc_bi(
+                    dst_planes, scratch, at, rf0[i], rf1[i], iMBOffsetX, y, 16, 8, mv0[i], mv1[i],
+                )?;
+            } else if bL0 {
+                mc_uni(dst_planes, at, LIST_0, rf0[i], iMBOffsetX, y, 16, 8, mv0[i])?;
+            } else if bL1 {
+                mc_uni(dst_planes, at, LIST_1, rf1[i], iMBOffsetX, y, 16, 8, mv1[i])?;
+            }
+        }
+    } else if IS_INTER_8x16(iMBType) {
+        let mv0 = [meta.mv[LIST_0][iMBXY][0], meta.mv[LIST_0][iMBXY][2]];
+        let mv1 = [meta.mv[LIST_1][iMBXY][0], meta.mv[LIST_1][iMBXY][2]];
+        let rf0 = [
+            meta.ref_index[LIST_0][iMBXY][0],
+            meta.ref_index[LIST_0][iMBXY][2],
+        ];
+        let rf1 = [
+            meta.ref_index[LIST_1][iMBXY][0],
+            meta.ref_index[LIST_1][iMBXY][2],
+        ];
+        for i in 0..2usize {
+            let at = mb.blk((i as isize) << 3, 0);
+            let x = iMBOffsetX + ((i as i32) << 3);
+            let bL0 = IS_DIR(iMBType, i, LIST_0);
+            let bL1 = IS_DIR(iMBType, i, LIST_1);
+            if bL0 && bL1 {
+                mc_bi(
+                    dst_planes, scratch, at, rf0[i], rf1[i], x, iMBOffsetY, 8, 16, mv0[i], mv1[i],
+                )?;
+            } else if bL0 {
+                mc_uni(dst_planes, at, LIST_0, rf0[i], x, iMBOffsetY, 8, 16, mv0[i])?;
+            } else if bL1 {
+                mc_uni(dst_planes, at, LIST_1, rf1[i], x, iMBOffsetY, 8, 16, mv1[i])?;
+            }
+        }
+    } else if IS_Inter_8x8(iMBType) {
+        let mv = [&meta.mv[LIST_0][iMBXY], &meta.mv[LIST_1][iMBXY]];
+        let rf = [
+            &meta.ref_index[LIST_0][iMBXY],
+            &meta.ref_index[LIST_1][iMBXY],
+        ];
+        let pSubMbType = *pCurDqLayer.grid.sub_mb_type.get(iMBXY);
+        for i in 0..4usize {
+            let iSubMBType = pSubMbType[i];
+            let iBlk8X = ((i & 1) << 3) as i32;
+            let iBlk8Y = ((i >> 1) << 3) as i32;
+            let iXOffset = iMBOffsetX + iBlk8X;
+            let iYOffset = iMBOffsetY + iBlk8Y;
+            let iIIdx = ((i >> 1) << 3) + ((i & 1) << 1);
+            let blk8 = mb.blk(iBlk8X as isize, iBlk8Y as isize);
+
+            let is_bi = IS_TYPE_L0(iSubMBType) && IS_TYPE_L1(iSubMBType);
+            let uni_list = if IS_TYPE_L0(iSubMBType) {
+                LIST_0
+            } else {
+                LIST_1
+            };
+            let run_sub = |dst_planes: &mut [PlaneBandMut16<'_>; 3],
+                           scratch: &mut BiPredScratch16,
+                           at: McDst,
+                           x: i32,
+                           y: i32,
+                           w: usize,
+                           h: usize,
+                           slot: usize|
+             -> Result<(), McError> {
+                if is_bi {
+                    mc_bi(
+                        dst_planes,
+                        scratch,
+                        at,
+                        rf[LIST_0][iIIdx],
+                        rf[LIST_1][iIIdx],
+                        x,
+                        y,
+                        w,
+                        h,
+                        mv[LIST_0][slot],
+                        mv[LIST_1][slot],
+                    )
+                } else {
+                    mc_uni(
+                        dst_planes,
+                        at,
+                        uni_list,
+                        rf[uni_list][iIIdx],
+                        x,
+                        y,
+                        w,
+                        h,
+                        mv[uni_list][slot],
+                    )
+                }
+            };
+
+            if IS_SUB_8x8(iSubMBType) {
+                run_sub(dst_planes, scratch, blk8, iXOffset, iYOffset, 8, 8, iIIdx)?;
+            } else if IS_SUB_8x4(iSubMBType) {
+                run_sub(dst_planes, scratch, blk8, iXOffset, iYOffset, 8, 4, iIIdx)?;
+                run_sub(
+                    dst_planes,
+                    scratch,
+                    blk8.blk(0, 4),
+                    iXOffset,
+                    iYOffset + 4,
+                    8,
+                    4,
+                    iIIdx + 4,
+                )?;
+            } else if IS_SUB_4x8(iSubMBType) {
+                run_sub(dst_planes, scratch, blk8, iXOffset, iYOffset, 4, 8, iIIdx)?;
+                run_sub(
+                    dst_planes,
+                    scratch,
+                    blk8.blk(4, 0),
+                    iXOffset + 4,
+                    iYOffset,
+                    4,
+                    8,
+                    iIIdx + 1,
+                )?;
+            } else if IS_SUB_4x4(iSubMBType) {
+                for j in 0..4usize {
+                    let iJIdx = ((j >> 1) << 2) + (j & 1);
+                    let iBlk4X = ((j & 1) << 2) as i32;
+                    let iBlk4Y = ((j >> 1) << 2) as i32;
+                    run_sub(
+                        dst_planes,
+                        scratch,
+                        blk8.blk(iBlk4X as isize, iBlk4Y as isize),
+                        iXOffset + iBlk4X,
+                        iYOffset + iBlk4Y,
+                        4,
+                        4,
+                        iIIdx + iJIdx,
+                    )?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn mb_inter_sample_construction_u16(
+    dq: &DqLayerState,
+    dst_planes: &mut [PlaneBandMut16<'_>; 3],
+    tcoeff: &[i32; 384],
+    format: PicFormat,
+) {
+    let iMbXy = dq.iMbXyIndex as usize;
+    let (mb_x, mb_y) = (dq.iMbX as isize, dq.iMbY as isize);
+    let cbp = *dq.grid.cbp.get(iMbXy) as u8;
+    let cbp_luma = cbp & 15;
+    let cbp_chroma = cbp >> 4;
+    let pTransformSize8x8 = *dq.grid.transform_size8x8_flag.get(iMbXy);
+    let pNzc = *dq.grid.nzc.get(iMbXy);
+    let max_y = (1u16 << format.bit_depth_luma) - 1;
+    let max_c = (1u16 << format.bit_depth_chroma) - 1;
+
+    if cbp_luma != 0 {
+        if pTransformSize8x8 {
+            for i in 0..4 {
+                if (cbp_luma & (1 << i)) != 0 {
+                    let iIndex = g_kuiMbCountScan4Idx[i << 2] as usize;
+                    if pNzc[iIndex] != 0
+                        || pNzc[iIndex + 1] != 0
+                        || pNzc[iIndex + 4] != 0
+                        || pNzc[iIndex + 5] != 0
+                    {
+                        let (dx, dy) =
+                            (((iIndex % 4) << 2) as isize, ((iIndex >> 2) << 2) as isize);
+                        if let Some(rs) = slice_array::<i32, 64>(tcoeff, i << 6) {
+                            high_bit_depth::idct_8x8_add_u16(
+                                &mut dst_planes[0].cursor_mut((mb_x << 4) + dx, (mb_y << 4) + dy),
+                                rs,
+                                max_y,
+                            );
+                        }
+                    }
+                }
+            }
+        } else {
+            for (q, (dx, dy, nz)) in [(0isize, 0isize, 0usize), (8, 0, 2), (0, 8, 8), (8, 8, 10)]
+                .into_iter()
+                .enumerate()
+            {
+                if (cbp_luma & (1 << q)) != 0 {
+                    if let (Some(rs), Some(nzc)) = (
+                        slice_array::<i32, 64>(tcoeff, q << 6),
+                        slice_array::<i8, 6>(&pNzc, nz),
+                    ) {
+                        high_bit_depth::idct_four_4x4_add_u16(
+                            &mut dst_planes[0].cursor_mut((mb_x << 4) + dx, (mb_y << 4) + dy),
+                            rs,
+                            nzc,
+                            max_y,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    if cbp_chroma != 0 && !format.is_monochrome() {
+        for (plane, (coeff, nz)) in [(256usize, 16usize), (320, 18)].into_iter().enumerate() {
+            if let (Some(rs), Some(nzc)) = (
+                slice_array::<i32, 64>(tcoeff, coeff),
+                slice_array::<i8, 6>(&pNzc, nz),
+            ) {
+                high_bit_depth::idct_four_4x4_add_u16(
+                    &mut dst_planes[plane + 1].cursor_mut(mb_x << 3, mb_y << 3),
+                    rs,
+                    nzc,
+                    max_c,
+                );
+            }
+        }
+    }
+}
+
+fn rec_chroma_u16(
+    iMBXY: usize,
+    dst_planes: &mut [PlaneBandMut16<'_>; 3],
+    dq: &DqLayerState,
+    tcoeff: &[i32; 384],
+    format: PicFormat,
+) {
+    if format.is_monochrome() {
+        return;
+    }
+    let (mb_x, mb_y) = (dq.iMbX as isize, dq.iMbY as isize);
+    let iChromaPredMode = *dq.grid.chroma_pred_mode.get(iMBXY) as usize;
+    let bd_c = format.bit_depth_chroma;
+    let max_c = (1u16 << bd_c) - 1;
+
+    high_bit_depth::intra_chroma_8x8_u16(
+        &mut dst_planes[1].cursor_mut(mb_x << 3, mb_y << 3),
+        iChromaPredMode,
+        bd_c,
+    );
+    high_bit_depth::intra_chroma_8x8_u16(
+        &mut dst_planes[2].cursor_mut(mb_x << 3, mb_y << 3),
+        iChromaPredMode,
+        bd_c,
+    );
+
+    let uiCbpC = ((*dq.grid.cbp.get(iMBXY)) as u8) >> 4;
+    if uiCbpC == 1 || uiCbpC == 2 {
+        let pNzc = *dq.grid.nzc.get(iMBXY);
+        for i in 0..2 {
+            if let (Some(rs), Some(nzc)) = (
+                slice_array::<i32, 64>(tcoeff, 256 + (i << 6)),
+                slice_array::<i8, 6>(&pNzc, 16 + 2 * i),
+            ) {
+                high_bit_depth::idct_four_4x4_add_u16(
+                    &mut dst_planes[i + 1].cursor_mut(mb_x << 3, mb_y << 3),
+                    rs,
+                    nzc,
+                    max_c,
+                );
+            }
+        }
+    }
+}
+
+fn mb_intra_construction_u16(
+    dst_planes: &mut [PlaneBandMut16<'_>; 3],
+    meta: &MbMetaRef<'_>,
+    dq: &DqLayerState,
+    tcoeff: &[i32; 384],
+    format: PicFormat,
+) {
+    let iMbXy = dq.iMbXyIndex as usize;
+    let mb_type = meta.mb_type[iMbXy];
+    let (mb_x, mb_y) = (dq.iMbX as isize, dq.iMbY as isize);
+    let bd_y = format.bit_depth_luma;
+    let max_y = (1u16 << bd_y) - 1;
+    let pNzc = *dq.grid.nzc.get(iMbXy);
+
+    if IS_INTRA16x16(mb_type) {
+        let iI16x16PredMode = dq.grid.intra_pred_mode.get(iMbXy)[7] as usize;
+        high_bit_depth::intra_16x16_u16(
+            &mut dst_planes[0].cursor_mut(mb_x << 4, mb_y << 4),
+            iI16x16PredMode,
+            bd_y,
+        );
+        for (q, (dx, dy, nz)) in [(0isize, 0isize, 0usize), (8, 0, 2), (0, 8, 8), (8, 8, 10)]
+            .into_iter()
+            .enumerate()
+        {
+            if let (Some(rs), Some(nzc)) = (
+                slice_array::<i32, 64>(tcoeff, q << 6),
+                slice_array::<i8, 6>(&pNzc, nz),
+            ) {
+                high_bit_depth::idct_four_4x4_add_u16(
+                    &mut dst_planes[0].cursor_mut((mb_x << 4) + dx, (mb_y << 4) + dy),
+                    rs,
+                    nzc,
+                    max_y,
+                );
+            }
+        }
+        rec_chroma_u16(iMbXy, dst_planes, dq, tcoeff, format);
+    } else if IS_INTRA8x8(mb_type) {
+        let pIntra8x8PredMode = *dq.grid.intra4x4_final_mode.get(iMbXy);
+        let avail = *dq.grid.intra_nxn_avail_flag.get(iMbXy);
+        let bTLAvail: [bool; 4] = [
+            (avail & 0x02) != 0,
+            (avail & 0x01) != 0,
+            (avail & 0x04) != 0,
+            true,
+        ];
+        let bTRAvail: [bool; 4] = [(avail & 0x01) != 0, (avail & 0x08) != 0, true, false];
+        for i in 0..4 {
+            let (dx, dy) = blk4_xy(i << 2);
+            let (x, y) = ((mb_x << 4) + dx, (mb_y << 4) + dy);
+            let iIndex = g_kuiMbCountScan4Idx[i << 2] as usize;
+            let uiMode = pIntra8x8PredMode[iIndex] as usize;
+            high_bit_depth::intra_8x8_u16(
+                &mut dst_planes[0].cursor_mut(x, y),
+                uiMode,
+                bTLAvail[i],
+                bTRAvail[i],
+                bd_y,
+            );
+            if pNzc[iIndex] != 0
+                || pNzc[iIndex + 1] != 0
+                || pNzc[iIndex + 4] != 0
+                || pNzc[iIndex + 5] != 0
+            {
+                if let Some(rs) = slice_array::<i32, 64>(tcoeff, i << 6) {
+                    high_bit_depth::idct_8x8_add_u16(
+                        &mut dst_planes[0].cursor_mut(x, y),
+                        rs,
+                        max_y,
+                    );
+                }
+            }
+        }
+        rec_chroma_u16(iMbXy, dst_planes, dq, tcoeff, format);
+    } else if IS_INTRA4x4(mb_type) {
+        let pIntra4x4PredMode = *dq.grid.intra4x4_final_mode.get(iMbXy);
+        for i in 0..16 {
+            let (dx, dy) = blk4_xy(i);
+            let (x, y) = ((mb_x << 4) + dx, (mb_y << 4) + dy);
+            let nzc_idx = g_kuiMbCountScan4Idx[i] as usize;
+            let uiMode = pIntra4x4PredMode[nzc_idx] as usize;
+            high_bit_depth::intra_4x4_u16(&mut dst_planes[0].cursor_mut(x, y), uiMode, bd_y);
+            if pNzc[nzc_idx] != 0 {
+                if let Some(rs) = slice_array::<i32, 16>(tcoeff, i << 4) {
+                    high_bit_depth::idct_4x4_add_u16(
+                        &mut dst_planes[0].cursor_mut(x, y),
+                        rs,
+                        max_y,
+                    );
+                }
+            }
+        }
+        rec_chroma_u16(iMbXy, dst_planes, dq, tcoeff, format);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn target_mb_construction_u16(
+    pCtx: &mut SliceCtx<'_>,
+    pCurDqLayer: &mut DqLayerState,
+    has_planes: bool,
+    dst_planes: &mut [PlaneBandMut16<'_>; 3],
+    meta: &MbMetaRef<'_>,
+    batch_refs: &BatchRefPlanes16<'_>,
+    scratch: &mut BiPredScratch16,
+    flags: SliceReconFlags,
+    tcoeff: &[i32; 384],
+    format: PicFormat,
+) -> i32 {
+    let iMbXy = pCurDqLayer.iMbXyIndex as usize;
+
+    if !has_planes || meta.mb_type.is_empty() {
+        return ERR_NONE;
+    }
+    let mb_type = meta.mb_type[iMbXy];
+
+    if mb_type == MB_TYPE_INTRA_PCM {
+        ERR_NONE
+    } else if IS_INTRA(mb_type) {
+        mb_intra_construction_u16(dst_planes, meta, pCurDqLayer, tcoeff, format);
+        ERR_NONE
+    } else if IS_INTER(mb_type) {
+        let cbp = *pCurDqLayer.grid.cbp.get(iMbXy);
+        if cbp == 0 {
+            if !flags.ref_pics_ok {
+                return ERR_INFO_MB_RECON_FAIL;
+            }
+            let pred_res = if flags.is_p_slice {
+                get_inter_pred_u16(batch_refs, dst_planes, meta, pCurDqLayer, format)
+            } else {
+                get_inter_b_pred_u16(
+                    batch_refs,
+                    dst_planes,
+                    meta,
+                    pCurDqLayer,
+                    scratch,
+                    flags.weighted_bipred_idc_is_1,
+                    format,
+                )
+            };
+            match pred_res {
+                Ok(()) => ERR_NONE,
+                Err(McError::Code(c)) => c,
+                Err(McError::RefFailed) => {
+                    *pCtx.iErrorCode |= dsRefLost;
+                    ref_pic_lost()
+                }
+            }
+        } else {
+            let pred_res = if flags.is_p_slice {
+                get_inter_pred_u16(batch_refs, dst_planes, meta, pCurDqLayer, format)
+            } else {
+                get_inter_b_pred_u16(
+                    batch_refs,
+                    dst_planes,
+                    meta,
+                    pCurDqLayer,
+                    scratch,
+                    flags.weighted_bipred_idc_is_1,
+                    format,
+                )
+            };
+            match pred_res {
+                Ok(()) => {
+                    mb_inter_sample_construction_u16(pCurDqLayer, dst_planes, tcoeff, format);
+                    ERR_NONE
+                }
+                Err(McError::Code(_)) => ERR_NONE,
+                Err(McError::RefFailed) => {
+                    *pCtx.iErrorCode |= dsRefLost;
+                    ref_pic_lost()
+                }
+            }
+        }
+    } else {
+        ERR_INFO_MB_RECON_FAIL
+    }
+}
+
+/// High-bit-depth (>8-bit, `u16`/`i32`) counterpart of [`decode_slice_worker`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn decode_slice_worker_u16<'a>(
+    pCtx: &mut SliceCtx<'_>,
+    pCurDqLayer: &mut DqLayerState,
+    pDec: &mut PicWriter,
+    pRefs: &'a SliceRefBindings,
+    pBsRd: &mut BsReader,
+    coeff_buf: &mut [[i32; 384]; RECON_COEFF_BATCH],
+    bReconstruct: bool,
+    is_ref_nal: bool,
+    max_inline_deblock_row: usize,
+    allow_progressive_publish: bool,
+    slice_recon_damaged: &mut bool,
+) -> i32 {
+    pCurDqLayer.sLayerInfo.sSliceInLayer.iTotalMbInCurSlice = 0;
+    pCurDqLayer.sLayerInfo.sSliceInLayer.iReconFailMbCount = -1;
+    debug_assert!(
+        pRefs
+            .ref_list
+            .iter()
+            .flatten()
+            .flatten()
+            .all(|r| !std::ptr::eq(r.pic(), pDec.pic())),
+        "destination picture must never alias a reference picture"
+    );
+
+    let format = pDec.pic().format();
+    let slice_type = pCurDqLayer
+        .sLayerInfo
+        .sSliceInLayer
+        .sSliceHeaderExt
+        .sSliceHeader
+        .eSliceType;
+
+    let pDecMbFunc: PWelsDecMbFunc<i32> = if pCtx.pps.bEntropyCodingModeFlag {
+        if slice_type == EWelsSliceType::P_SLICE {
+            WelsDecodeMbCabacPSlice
+        } else if slice_type == EWelsSliceType::B_SLICE {
+            WelsDecodeMbCabacBSlice
+        } else {
+            WelsDecodeMbCabacISlice
+        }
+    } else if slice_type == EWelsSliceType::P_SLICE {
+        WelsDecodeMbCavlcPSlice
+    } else if slice_type == EWelsSliceType::B_SLICE {
+        WelsDecodeMbCavlcBSlice
+    } else {
+        WelsDecodeMbCavlcISlice
+    };
+
+    pCtx.eIntraPredConstraint = IntraPredConstraint::from_flag(pCtx.pps.bConstainedIntraPredFlag);
+    pCtx.eSliceType = slice_type;
+    if pCtx.pps.bEntropyCodingModeFlag {
+        let iQp = pCurDqLayer
+            .sLayerInfo
+            .sSliceInLayer
+            .sSliceHeaderExt
+            .sSliceHeader
+            .iSliceQp;
+        let iCabacInitIdc = pCurDqLayer
+            .sLayerInfo
+            .sSliceInLayer
+            .sSliceHeaderExt
+            .sSliceHeader
+            .iCabacInitIdc;
+        WelsCabacContextInit(
+            pCtx.pCabacCtx,
+            pCurDqLayer.sLayerInfo.sSliceInLayer.eSliceType,
+            iCabacInitIdc,
+            iQp,
+        );
+        pCurDqLayer.sLayerInfo.sSliceInLayer.iLastDeltaQp = 0;
+        let err = InitCabacDecEngineFromBS(pCtx.sCabacDecEngine, pBsRd, pCtx.sRawData);
+        if err != ERR_NONE {
+            return err;
+        }
+    }
+
+    let bEcEnabled = pCtx.bEcActive;
+
+    let (filter_idc, e_slice_type, alpha_offset, beta_offset, first_mb) = {
+        let slice = &pCurDqLayer.sLayerInfo.sSliceInLayer;
+        let sh = &slice.sSliceHeaderExt.sSliceHeader;
+        (
+            sh.uiDisableDeblockingFilterIdc,
+            slice.eSliceType,
+            sh.iSliceAlphaC0Offset,
+            sh.iSliceBetaOffset,
+            sh.iFirstMbInSlice,
+        )
+    };
+    let mb_w = pCurDqLayer.iMbWidth.max(0) as usize;
+    let mb_h = pCurDqLayer.iMbHeight.max(0) as usize;
+
+    let mut iNextMbXyIndex = first_mb;
+    if pCurDqLayer.iMbWidth > 0 {
+        pCurDqLayer.iMbX = iNextMbXyIndex % pCurDqLayer.iMbWidth;
+        pCurDqLayer.iMbY = iNextMbXyIndex / pCurDqLayer.iMbWidth;
+    }
+    pCurDqLayer.iMbXyIndex = iNextMbXyIndex;
+    pCurDqLayer.sLayerInfo.sSliceInLayer.iMbSkipRun = -1;
+    let iSliceIdc = (first_mb << 7) + pCurDqLayer.uiLayerDqId as i32;
+
+    let kiCountNumMb = pCtx.sps.uiTotalMbCount as i32;
+
+    let bDoRecon = bReconstruct
+        && !pCtx.bParseOnly
+        && (pCtx.bAvcBasedFlag || (pCurDqLayer.iMbWidth << 4) == pCtx.iCurSeqIntervalMaxPicWidth);
+    let recon_flags = SliceReconFlags {
+        is_p_slice: pCtx.eSliceType == EWelsSliceType::P_SLICE,
+        weighted_bipred_idc_is_1: pCtx.pps.uiWeightedBipredIdc == 1,
+        ref_pics_ok: pRefs.ref_pics_ok,
+    };
+
+    let is_ipb = e_slice_type == EWelsSliceType::I_SLICE as u8
+        || e_slice_type == EWelsSliceType::P_SLICE as u8
+        || e_slice_type == EWelsSliceType::B_SLICE as u8;
+    let is_p = e_slice_type == EWelsSliceType::P_SLICE as u8;
+    let is_b = e_slice_type == EWelsSliceType::B_SLICE as u8;
+    let clear_l0 = !is_p && !is_b && pCurDqLayer.ref_pic_written[LIST_0];
+    let clear_l1 = !is_b && pCurDqLayer.ref_pic_written[LIST_1];
+    let need_record_ref = bDoRecon
+        && is_ipb
+        && (filter_idc == 0 || filter_idc == 2)
+        && (is_p || is_b || clear_l0 || clear_l1);
+    let ref_lut0 = if need_record_ref {
+        build_ref_tag_lut256(&pRefs.ref_tag_lut[LIST_0])
+    } else {
+        [0u8; 256]
+    };
+    let ref_lut1 = if need_record_ref && is_b {
+        build_ref_tag_lut256(&pRefs.ref_tag_lut[LIST_1])
+    } else {
+        [0u8; 256]
+    };
+    let mut ref_written_end = 0usize;
+    let mut slice_idx: u16 = 0;
+    let mut slice_recon_end_mb = pCurDqLayer.row_state.contiguous_recon_end_mb;
+
+    if bDoRecon {
+        let params = SliceDeblockParams {
+            filter_idc: filter_idc as i8,
+            slice_type: e_slice_type,
+            alpha_offset: alpha_offset as i8,
+            beta_offset: beta_offset as i8,
+        };
+        let sp = &mut pCurDqLayer.row_state.slice_params;
+        slice_idx = if sp.last().is_some_and(|p| *p == params) {
+            (sp.len() - 1) as u16
+        } else if let Some(pos) = sp.iter().position(|p| *p == params) {
+            pos as u16
+        } else if sp.len() < u16::MAX as usize {
+            let idx = sp.len() as u16;
+            sp.push(params);
+            idx
+        } else {
+            (sp.len() - 1) as u16
+        };
+
+        if mb_w > 0 && first_mb >= 0 {
+            let first_mb_u = first_mb as usize;
+            if first_mb_u < slice_recon_end_mb {
+                slice_recon_end_mb = first_mb_u;
+            }
+        }
+
+        if need_record_ref {
+            if is_p || is_b {
+                if first_mb != 0 && pCurDqLayer.ref_pic_dirty[LIST_0] {
+                    pCurDqLayer.ref_picture[LIST_0].as_mut_slice().fill([0; 4]);
+                    pCurDqLayer.ref_pic_dirty[LIST_0] = false;
+                }
+                pCurDqLayer.ref_pic_written[LIST_0] = true;
+            }
+            if is_b {
+                if first_mb != 0 && pCurDqLayer.ref_pic_dirty[LIST_1] {
+                    pCurDqLayer.ref_picture[LIST_1].as_mut_slice().fill([0; 4]);
+                    pCurDqLayer.ref_pic_dirty[LIST_1] = false;
+                }
+                pCurDqLayer.ref_pic_written[LIST_1] = true;
+            }
+        }
+    }
+
+    let can_inline_deblock = bDoRecon
+        && is_ipb
+        && filter_idc <= 2
+        && pDec.pic().has_planes()
+        && mb_w > 0
+        && mb_h > 0
+        && first_mb >= 0
+        && first_mb as usize == pCurDqLayer.row_state.contiguous_recon_end_mb;
+
+    let finish_ref_pic_dirty = |dq: &mut DqLayerState, written_end: usize| {
+        if !(bDoRecon && need_record_ref && first_mb == 0) {
+            return;
+        }
+        let dq_len = dq.ref_picture[LIST_0].as_slice().len();
+        if (is_p || is_b) && dq.ref_pic_dirty[LIST_0] {
+            if written_end < dq_len {
+                dq.ref_picture[LIST_0].as_mut_slice()[written_end..].fill([0; 4]);
+            }
+            dq.ref_pic_dirty[LIST_0] = false;
+        }
+        if is_b && dq.ref_pic_dirty[LIST_1] {
+            if written_end < dq_len {
+                dq.ref_picture[LIST_1].as_mut_slice()[written_end..].fill([0; 4]);
+            }
+            dq.ref_pic_dirty[LIST_1] = false;
+        }
+    };
+
+    let advance_inline_rows_cb =
+        |dq: &mut DqLayerState, pDec: &mut PicWriter, recon_end_mb: usize| {
+            if !can_inline_deblock {
+                return;
+            }
+            advance_inline_rows(
+                dq,
+                pDec,
+                recon_end_mb,
+                mb_w,
+                mb_h,
+                filter_idc,
+                max_inline_deblock_row,
+                is_ref_nal,
+                allow_progressive_publish,
+            );
+        };
+
+    const MB_BATCH: usize = 512;
+    static EMPTY_TCOEFF_I32: [i32; 384] = [0i32; 384];
+    static EMPTY_BATCH_REFS_16: BatchRefPlanes16<'static> = BatchRefPlanes16::empty();
+
+    #[derive(Copy, Clone)]
+    struct PendingRecon16 {
+        mb_xy: i32,
+        mb_x: i32,
+        mb_y: i32,
+        mb_count: i32,
+        coeff_slot: i16,
+    }
+
+    struct BatchReconCfg16<'a> {
+        recon_flags: SliceReconFlags,
+        format: PicFormat,
+        slice_idx: u16,
+        first_mb: i32,
+        is_p: bool,
+        is_b: bool,
+        clear_l0: bool,
+        clear_l1: bool,
+        need_record_ref: bool,
+        can_inline_deblock: bool,
+        ref_lut0: &'a [u8; 256],
+        ref_lut1: &'a [u8; 256],
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn reconstruct_pending_batch_u16(
+        cfg: &BatchReconCfg16<'_>,
+        pCtx: &mut SliceCtx<'_>,
+        dq: &mut DqLayerState,
+        pDec: &mut PicWriter,
+        batch: &[PendingRecon16],
+        coeff_buf: &[[i32; 384]; RECON_COEFF_BATCH],
+        batch_refs: &BatchRefPlanes16<'_>,
+        scratch: &mut BiPredScratch16,
+        written_end: &mut usize,
+        recon_end_mb: &mut usize,
+    ) {
+        let (saved_xy, saved_x, saved_y) = (dq.iMbXyIndex, dq.iMbX, dq.iMbY);
+        let has_planes = pDec.pic().has_planes();
+        let (mut dst_planes, meta) = pDec.tail_planes_and_all_mb_meta_u16();
+        let mut done_len = 0usize;
+        let start_xy = batch[0].mb_xy as usize;
+        let mut contiguous = true;
+        for (idx, &item) in batch.iter().enumerate() {
+            if dq.sLayerInfo.sSliceInLayer.iReconFailMbCount >= 0 {
+                break;
+            }
+            dq.iMbXyIndex = item.mb_xy;
+            dq.iMbX = item.mb_x;
+            dq.iMbY = item.mb_y;
+            let tc = if item.coeff_slot >= 0 {
+                &coeff_buf[item.coeff_slot as usize]
+            } else {
+                &EMPTY_TCOEFF_I32
+            };
+            let recon_ret = target_mb_construction_u16(
+                pCtx,
+                dq,
+                has_planes,
+                &mut dst_planes,
+                &meta,
+                batch_refs,
+                scratch,
+                cfg.recon_flags,
+                tc,
+                cfg.format,
+            );
+            if recon_ret != ERR_NONE {
+                dq.sLayerInfo.sSliceInLayer.iReconFailMbCount = item.mb_count;
+                break;
+            }
+            if item.mb_xy as usize != start_xy + idx {
+                contiguous = false;
+            }
+            done_len = idx + 1;
+        }
+        if done_len > 0 {
+            if contiguous {
+                let end_xy = start_xy + done_len;
+                dq.row_state.mb_slice_idx.as_mut_slice()[start_xy..end_xy].fill(cfg.slice_idx);
+                if cfg.can_inline_deblock && start_xy <= *recon_end_mb && *recon_end_mb < end_xy {
+                    *recon_end_mb = end_xy;
+                }
+                if cfg.need_record_ref {
+                    let mb_types = &meta.mb_type[start_xy..end_xy];
+                    if cfg.is_b {
+                        let r0s = &meta.ref_index[LIST_0][start_xy..end_xy];
+                        let r1s = &meta.ref_index[LIST_1][start_xy..end_xy];
+                        let [rp0, rp1] = &mut dq.ref_picture;
+                        let dst0 = &mut rp0.as_mut_slice()[start_xy..end_xy];
+                        let dst1 = &mut rp1.as_mut_slice()[start_xy..end_xy];
+                        for (((dst0_i, dst1_i), &mb_type), (r0, r1)) in dst0
+                            .iter_mut()
+                            .zip(dst1.iter_mut())
+                            .zip(mb_types)
+                            .zip(r0s.iter().zip(r1s))
+                        {
+                            if IS_INTRA(mb_type) {
+                                *dst0_i = [0; 4];
+                                *dst1_i = [0; 4];
+                            } else {
+                                *dst0_i = resolve_mb_ref_pics_lut256(r0, cfg.ref_lut0);
+                                *dst1_i = resolve_mb_ref_pics_lut256(r1, cfg.ref_lut1);
+                            }
+                        }
+                    } else if cfg.is_p {
+                        let r0s = &meta.ref_index[LIST_0][start_xy..end_xy];
+                        let dst0 = &mut dq.ref_picture[LIST_0].as_mut_slice()[start_xy..end_xy];
+                        for ((dst0_i, &mb_type), r0) in dst0.iter_mut().zip(mb_types).zip(r0s) {
+                            *dst0_i = if IS_INTRA(mb_type) {
+                                [0; 4]
+                            } else {
+                                resolve_mb_ref_pics_lut256(r0, cfg.ref_lut0)
+                            };
+                        }
+                        if cfg.clear_l1 {
+                            dq.ref_picture[LIST_1].as_mut_slice()[start_xy..end_xy].fill([0; 4]);
+                        }
+                    } else {
+                        if cfg.clear_l0 {
+                            dq.ref_picture[LIST_0].as_mut_slice()[start_xy..end_xy].fill([0; 4]);
+                        }
+                        if cfg.clear_l1 {
+                            dq.ref_picture[LIST_1].as_mut_slice()[start_xy..end_xy].fill([0; 4]);
+                        }
+                    }
+                    if cfg.first_mb == 0 && start_xy <= *written_end && *written_end < end_xy {
+                        *written_end = end_xy;
+                    }
+                }
+            } else {
+                for item in &batch[..done_len] {
+                    let mb_xy = item.mb_xy as usize;
+                    *dq.row_state.mb_slice_idx.get_mut(mb_xy) = cfg.slice_idx;
+                    if cfg.need_record_ref {
+                        let mb_type = meta.mb_type[mb_xy];
+                        let ref0 = &meta.ref_index[LIST_0][mb_xy];
+                        let ref1 = &meta.ref_index[LIST_1][mb_xy];
+                        record_mb_ref_pics_entry(
+                            cfg.is_p,
+                            cfg.is_b,
+                            cfg.clear_l0,
+                            cfg.clear_l1,
+                            cfg.ref_lut0,
+                            cfg.ref_lut1,
+                            dq,
+                            mb_type,
+                            ref0,
+                            ref1,
+                            mb_xy,
+                        );
+                        if cfg.first_mb == 0 && mb_xy == *written_end {
+                            *written_end = mb_xy + 1;
+                        }
+                    }
+                    if cfg.can_inline_deblock && mb_xy == *recon_end_mb {
+                        *recon_end_mb = mb_xy + 1;
+                    }
+                }
+            }
+        }
+        dq.iMbXyIndex = saved_xy;
+        dq.iMbX = saved_x;
+        dq.iMbY = saved_y;
+    }
+
+    let batch_cfg = BatchReconCfg16 {
+        recon_flags,
+        format,
+        slice_idx,
+        first_mb,
+        is_p,
+        is_b,
+        clear_l0,
+        clear_l1,
+        need_record_ref,
+        can_inline_deblock,
+        ref_lut0: &ref_lut0,
+        ref_lut1: &ref_lut1,
+    };
+
+    let mut uiEosFlag: u32 = 0;
+    let mut pending = [PendingRecon16 {
+        mb_xy: 0,
+        mb_x: 0,
+        mb_y: 0,
+        mb_count: 0,
+        coeff_slot: -1,
+    }; MB_BATCH];
+    let mut pending_len = 0usize;
+    let mut coeff_used = 0usize;
+    let mut flushed_any = false;
+    let mut cur_max_qpel = [[i32::MIN; MAX_DPB_COUNT]; LIST_A];
+    let mut bi_pred_scratch = BiPredScratch16::new();
+
+    const PADDING_LENGTH: i32 = 32;
+    let max_clip_y = ((pCurDqLayer.iMbHeight << 4) + PADDING_LENGTH - 19) * 4;
+    let mut in_flight_mask = if bDoRecon && (is_p || is_b) {
+        pRefs.refresh_in_flight_mask(is_p, is_b)
+    } else {
+        [0; LIST_A]
+    };
+    let mut track_in_flight = (in_flight_mask[0] | in_flight_mask[1]) != 0;
+    let mut batch_refs: BatchRefPlanes16<'a> = BatchRefPlanes16::empty();
+    let mut full_refs_ready = false;
+
+    let flush_batch = |pCtx: &mut SliceCtx<'_>,
+                       dq: &mut DqLayerState,
+                       pDec: &mut PicWriter,
+                       pRefs: &'a SliceRefBindings,
+                       batch: &[PendingRecon16],
+                       coeff_buf: &[[i32; 384]; RECON_COEFF_BATCH],
+                       batch_refs: &mut BatchRefPlanes16<'a>,
+                       scratch: &mut BiPredScratch16,
+                       full_refs_ready: &mut bool,
+                       in_flight_mask: &mut [u32; LIST_A],
+                       track_in_flight: &mut bool,
+                       cur_max_qpel: &mut [[i32; MAX_DPB_COUNT]; LIST_A],
+                       written_end: &mut usize,
+                       recon_end_mb: &mut usize| {
+        if batch.is_empty() {
+            return;
+        }
+        if !(is_p || is_b) {
+            reconstruct_pending_batch_u16(
+                &batch_cfg,
+                pCtx,
+                dq,
+                pDec,
+                batch,
+                coeff_buf,
+                &EMPTY_BATCH_REFS_16,
+                scratch,
+                written_end,
+                recon_end_mb,
+            );
+        } else if *track_in_flight {
+            let req_rows = finalize_batch_req_rows(pRefs, in_flight_mask, cur_max_qpel);
+            *cur_max_qpel = [[i32::MIN; MAX_DPB_COUNT]; LIST_A];
+            batch_refs.update_for_batch(pRefs, &req_rows, in_flight_mask, is_p, is_b);
+            reconstruct_pending_batch_u16(
+                &batch_cfg,
+                pCtx,
+                dq,
+                pDec,
+                batch,
+                coeff_buf,
+                batch_refs,
+                scratch,
+                written_end,
+                recon_end_mb,
+            );
+            *in_flight_mask = pRefs.refresh_in_flight_mask(is_p, is_b);
+            *track_in_flight = (in_flight_mask[0] | in_flight_mask[1]) != 0;
+        } else {
+            if !*full_refs_ready {
+                batch_refs.fill_cached_full(pRefs, is_p, is_b);
+                *full_refs_ready = true;
+            }
+            reconstruct_pending_batch_u16(
+                &batch_cfg,
+                pCtx,
+                dq,
+                pDec,
+                batch,
+                coeff_buf,
+                batch_refs,
+                scratch,
+                written_end,
+                recon_end_mb,
+            );
+        }
+    };
+
+    loop {
+        if iNextMbXyIndex < 0 || iNextMbXyIndex >= kiCountNumMb {
+            break;
+        }
+
+        *pCurDqLayer.grid.slice_idc.get_mut(iNextMbXyIndex as usize) = iSliceIdc;
+        *pCtx.bMbRefConcealed = false;
+        let slot_idx = if bDoRecon { coeff_used } else { 0 };
+        let iRet = pDecMbFunc(
+            pCtx,
+            pCurDqLayer,
+            pDec,
+            pRefs,
+            pBsRd,
+            &mut uiEosFlag,
+            &mut coeff_buf[slot_idx],
+        );
+        *pCurDqLayer
+            .grid
+            .mb_ref_concealed_flag
+            .get_mut(iNextMbXyIndex as usize) = *pCtx.bMbRefConcealed;
+        if iRet != ERR_NONE {
+            if bDoRecon {
+                if bEcEnabled {
+                    if pending_len > 0 {
+                        flush_batch(
+                            pCtx,
+                            pCurDqLayer,
+                            pDec,
+                            pRefs,
+                            &pending[..pending_len],
+                            coeff_buf,
+                            &mut batch_refs,
+                            &mut bi_pred_scratch,
+                            &mut full_refs_ready,
+                            &mut in_flight_mask,
+                            &mut track_in_flight,
+                            &mut cur_max_qpel,
+                            &mut ref_written_end,
+                            &mut slice_recon_end_mb,
+                        );
+                        advance_inline_rows_cb(pCurDqLayer, pDec, slice_recon_end_mb);
+                    }
+                } else if flushed_any {
+                    *slice_recon_damaged = true;
+                }
+                finish_ref_pic_dirty(pCurDqLayer, ref_written_end);
+            }
+            return iRet;
+        }
+
+        let cur_mb_count = pCurDqLayer.sLayerInfo.sSliceInLayer.iTotalMbInCurSlice;
+        if bDoRecon && pCurDqLayer.sLayerInfo.sSliceInLayer.iReconFailMbCount < 0 {
+            let mb_xy = iNextMbXyIndex as usize;
+            let mb_type = pDec.mb_type(mb_xy);
+            let cbp = *pCurDqLayer.grid.cbp.get(mb_xy);
+            let coeff_slot =
+                if mb_type != MB_TYPE_INTRA_PCM && (cbp != 0 || mb_type == MB_TYPE_INTRA16x16) {
+                    let s = coeff_used as i16;
+                    coeff_used += 1;
+                    s
+                } else {
+                    -1
+                };
+            pending[pending_len] = PendingRecon16 {
+                mb_xy: iNextMbXyIndex,
+                mb_x: pCurDqLayer.iMbX,
+                mb_y: pCurDqLayer.iMbY,
+                mb_count: cur_mb_count,
+                coeff_slot,
+            };
+            pending_len += 1;
+
+            if track_in_flight {
+                let meta = pDec.all_mb_meta();
+                accumulate_mb_ref_qpel(
+                    &in_flight_mask,
+                    max_clip_y,
+                    pCurDqLayer,
+                    &meta,
+                    recon_flags.is_p_slice,
+                    recon_flags.ref_pics_ok,
+                    mb_xy,
+                    pCurDqLayer.iMbY,
+                    &mut cur_max_qpel,
+                );
+            }
+
+            let at_row_end = can_inline_deblock && (pCurDqLayer.iMbX + 1 == pCurDqLayer.iMbWidth);
+            if pending_len == MB_BATCH || coeff_used == RECON_COEFF_BATCH || at_row_end {
+                flush_batch(
+                    pCtx,
+                    pCurDqLayer,
+                    pDec,
+                    pRefs,
+                    &pending[..pending_len],
+                    coeff_buf,
+                    &mut batch_refs,
+                    &mut bi_pred_scratch,
+                    &mut full_refs_ready,
+                    &mut in_flight_mask,
+                    &mut track_in_flight,
+                    &mut cur_max_qpel,
+                    &mut ref_written_end,
+                    &mut slice_recon_end_mb,
+                );
+                advance_inline_rows_cb(pCurDqLayer, pDec, slice_recon_end_mb);
+                flushed_any = true;
+                pending_len = 0;
+                coeff_used = 0;
+            }
+        }
+
+        pCurDqLayer.sLayerInfo.sSliceInLayer.iTotalMbInCurSlice = cur_mb_count + 1;
+        if uiEosFlag != 0 {
+            break;
+        }
+
+        iNextMbXyIndex += 1;
+        if pCurDqLayer.iMbWidth > 0 {
+            pCurDqLayer.iMbX += 1;
+            if pCurDqLayer.iMbX >= pCurDqLayer.iMbWidth {
+                pCurDqLayer.iMbX = 0;
+                pCurDqLayer.iMbY += 1;
+            }
+        }
+        pCurDqLayer.iMbXyIndex = iNextMbXyIndex;
+    }
+
+    if bDoRecon {
+        if pending_len > 0 {
+            flush_batch(
+                pCtx,
+                pCurDqLayer,
+                pDec,
+                pRefs,
+                &pending[..pending_len],
+                coeff_buf,
+                &mut batch_refs,
+                &mut bi_pred_scratch,
+                &mut full_refs_ready,
+                &mut in_flight_mask,
+                &mut track_in_flight,
+                &mut cur_max_qpel,
+                &mut ref_written_end,
+                &mut slice_recon_end_mb,
+            );
+            advance_inline_rows_cb(pCurDqLayer, pDec, slice_recon_end_mb);
         }
         finish_ref_pic_dirty(pCurDqLayer, ref_written_end);
     }

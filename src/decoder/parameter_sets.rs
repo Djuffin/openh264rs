@@ -323,6 +323,7 @@ impl TagSps {
     }
 
     /// True if either luma or chroma sample bit depth exceeds 8 bits.
+    #[cfg(test)]
     #[inline]
     pub const fn is_high_bit_depth(&self) -> bool {
         self.uiBitDepthLuma > 8 || self.uiBitDepthChroma > 8

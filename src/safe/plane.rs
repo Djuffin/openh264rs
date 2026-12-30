@@ -1667,6 +1667,358 @@ impl RefSamples for PlaneCursorMut<'_> {
     }
 }
 
+// ============================================================================
+// 16-bit sample plane bands and cursors (High 10 / >8-bit profiles)
+// ============================================================================
+
+/// A read-only horizontal band of a 16-bit (`u16`) padded sample plane covering
+/// logical rows `[y_start, y_end)`.
+///
+/// Both `stride` and `biased_origin` are measured in **`u16` samples** (not bytes).
+#[derive(Clone, Copy, Debug)]
+pub struct PlaneBand16<'a> {
+    buf: &'a [u16],
+    stride: usize,
+    /// Pre-biased sample offset from `buf[0]` to logical `(0, 0)`:
+    /// `pad as isize - (y_start * stride) as isize`.
+    biased_origin: isize,
+}
+
+impl<'a> PlaneBand16<'a> {
+    /// An empty 16-bit band covering no rows.
+    #[allow(dead_code)]
+    #[inline(always)]
+    pub const fn empty() -> Self {
+        Self {
+            buf: &[],
+            stride: 0,
+            biased_origin: 0,
+        }
+    }
+
+    /// Constructs a read-only horizontal band from a `u16` slice, sample stride,
+    /// and pre-biased logical `(0, 0)` sample offset.
+    #[inline(always)]
+    pub(crate) fn from_raw_parts(buf: &'a [u16], stride: usize, biased_origin: isize) -> Self {
+        debug_assert!(stride <= u32::MAX as usize);
+        Self {
+            buf,
+            stride,
+            biased_origin,
+        }
+    }
+
+    /// Whether this band covers no samples.
+    #[inline(always)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.buf.is_empty()
+    }
+
+    #[inline(always)]
+    fn local_center(&self, x: isize, y: isize) -> usize {
+        (self.biased_origin + y * self.stride as isize + x) as usize
+    }
+
+    /// A read cursor anchored at logical `(x, y)` within this band.
+    #[inline(always)]
+    pub fn cursor(&self, x: isize, y: isize) -> PlaneCursor16<'a> {
+        debug_assert!(self.stride <= u32::MAX as usize);
+        PlaneCursor16 {
+            buf: self.buf,
+            center: self.local_center(x, y),
+            stride: self.stride,
+        }
+    }
+}
+
+/// Read-only Y/Cb/Cr 16-bit horizontal bands whose Cb and Cr planes share
+/// identical `stride` and `biased_origin` (in samples).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct YuvPlaneBands16<'a> {
+    y: PlaneBand16<'a>,
+    u_buf: &'a [u16],
+    v_buf: &'a [u16],
+    c_stride: usize,
+    c_biased_origin: isize,
+}
+
+impl<'a> YuvPlaneBands16<'a> {
+    #[inline(always)]
+    pub(crate) fn from_bands(bands: [PlaneBand16<'a>; 3]) -> Self {
+        let [y, u, v] = bands;
+        assert!(
+            u.stride == v.stride && u.biased_origin == v.biased_origin,
+            "16-bit chroma bands must share stride ({} vs {}) and biased_origin ({} vs {})",
+            u.stride,
+            v.stride,
+            u.biased_origin,
+            v.biased_origin,
+        );
+        debug_assert!(y.stride <= u32::MAX as usize && u.stride <= u32::MAX as usize);
+        Self {
+            y,
+            u_buf: u.buf,
+            v_buf: v.buf,
+            c_stride: u.stride,
+            c_biased_origin: u.biased_origin,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn cursors(
+        &self,
+        lx: isize,
+        ly: isize,
+        cx: isize,
+        cy: isize,
+    ) -> (PlaneCursor16<'a>, PlaneCursor16<'a>, PlaneCursor16<'a>) {
+        debug_assert!(self.y.stride <= u32::MAX as usize && self.c_stride <= u32::MAX as usize);
+        let src_y = self.y.cursor(lx, ly);
+        let cc = (self.c_biased_origin + cy * self.c_stride as isize + cx) as usize;
+        let src_u = PlaneCursor16 {
+            buf: self.u_buf,
+            center: cc,
+            stride: self.c_stride,
+        };
+        let src_v = PlaneCursor16 {
+            buf: self.v_buf,
+            center: cc,
+            stride: self.c_stride,
+        };
+        (src_y, src_u, src_v)
+    }
+}
+
+/// An exclusive, mutable horizontal band of a 16-bit (`u16`) padded sample plane.
+///
+/// Both `stride` and `biased_origin` are measured in **`u16` samples** (not bytes).
+#[derive(Debug)]
+pub struct PlaneBandMut16<'a> {
+    buf: &'a mut [u16],
+    stride: usize,
+    /// Pre-biased sample offset from `buf[0]` to logical `(0, 0)`.
+    biased_origin: isize,
+}
+
+impl<'a> PlaneBandMut16<'a> {
+    /// An empty mutable 16-bit band covering no rows.
+    #[inline(always)]
+    pub fn empty() -> Self {
+        Self {
+            buf: &mut [],
+            stride: 0,
+            biased_origin: 0,
+        }
+    }
+
+    /// Constructs a mutable horizontal band from a `u16` slice, sample stride,
+    /// and pre-biased logical `(0, 0)` sample offset.
+    #[inline(always)]
+    pub(crate) fn from_raw_parts(buf: &'a mut [u16], stride: usize, biased_origin: isize) -> Self {
+        debug_assert!(stride <= u32::MAX as usize);
+        Self {
+            buf,
+            stride,
+            biased_origin,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn stride(&self) -> usize {
+        self.stride
+    }
+
+    #[inline(always)]
+    pub(crate) fn biased_origin(&self) -> isize {
+        self.biased_origin
+    }
+
+    #[inline(always)]
+    pub(crate) fn buf_mut(&mut self) -> &mut [u16] {
+        self.buf
+    }
+
+    #[inline(always)]
+    pub fn is_empty(&self) -> bool {
+        self.buf.is_empty()
+    }
+
+    #[inline(always)]
+    fn local_center(&self, x: isize, y: isize) -> usize {
+        (self.biased_origin + y * self.stride as isize + x) as usize
+    }
+
+    /// A write cursor anchored at logical `(x, y)` within this band.
+    #[inline(always)]
+    pub fn cursor_mut(&mut self, x: isize, y: isize) -> PlaneCursorMut16<'_> {
+        debug_assert!(self.stride <= u32::MAX as usize);
+        PlaneCursorMut16 {
+            center: self.local_center(x, y),
+            buf: self.buf,
+            stride: self.stride,
+        }
+    }
+
+    /// Anchors write cursors at logical `(x, y)` on two bands (typically Cb/Cr)
+    /// that usually share `stride` and `biased_origin`.
+    #[inline(always)]
+    pub fn cursor_mut_pair<'b>(
+        a: &'b mut PlaneBandMut16<'_>,
+        b: &'b mut PlaneBandMut16<'_>,
+        x: isize,
+        y: isize,
+    ) -> (PlaneCursorMut16<'b>, PlaneCursorMut16<'b>) {
+        debug_assert!(a.stride <= u32::MAX as usize && b.stride <= u32::MAX as usize);
+        let ca = a.local_center(x, y);
+        let cb = if a.stride == b.stride && a.biased_origin == b.biased_origin {
+            ca
+        } else {
+            b.local_center(x, y)
+        };
+        (
+            PlaneCursorMut16 {
+                buf: a.buf,
+                center: ca,
+                stride: a.stride,
+            },
+            PlaneCursorMut16 {
+                buf: b.buf,
+                center: cb,
+                stride: b.stride,
+            },
+        )
+    }
+}
+
+/// A read view of a 16-bit (`u16`) plane anchored at some sample.
+#[derive(Clone, Copy, Debug)]
+pub struct PlaneCursor16<'a> {
+    buf: &'a [u16],
+    center: usize,
+    stride: usize,
+}
+
+impl<'a> PlaneCursor16<'a> {
+    /// Anchors a 16-bit read cursor at sample `center` of `buf`.
+    #[inline(always)]
+    pub fn new(buf: &'a [u16], center: usize, stride: usize) -> Self {
+        assert!(stride > 0, "stride must be non-zero");
+        assert!(stride <= u32::MAX as usize, "stride {stride} exceeds u32");
+        assert!(
+            center < buf.len(),
+            "cursor anchor {center} outside a buffer of {} samples",
+            buf.len()
+        );
+        Self {
+            buf,
+            center,
+            stride,
+        }
+    }
+
+    /// Sample at `(dx, dy)` relative to the anchor.
+    #[inline(always)]
+    pub fn at(&self, dx: isize, dy: isize) -> u16 {
+        self.buf[idx(self.center, dx, dy, self.stride)]
+    }
+
+    /// `len` samples of relative row `dy`, starting at relative column `dx0`.
+    #[inline(always)]
+    pub fn row(&self, dy: isize, dx0: isize, len: usize) -> &[u16] {
+        let start = idx(self.center, dx0, dy, self.stride);
+        &self.buf[start..][..len]
+    }
+
+    /// The same view rebased by `(dx, dy)`.
+    #[allow(dead_code)]
+    #[inline(always)]
+    pub fn advance(self, dx: isize, dy: isize) -> Self {
+        Self {
+            buf: self.buf,
+            center: idx(self.center, dx, dy, self.stride),
+            stride: self.stride,
+        }
+    }
+}
+
+/// A mutable view of a 16-bit (`u16`) plane anchored at some sample.
+#[derive(Debug)]
+pub struct PlaneCursorMut16<'a> {
+    buf: &'a mut [u16],
+    center: usize,
+    stride: usize,
+}
+
+impl<'a> PlaneCursorMut16<'a> {
+    /// Anchors a 16-bit write cursor at sample `center` of `buf`.
+    #[inline(always)]
+    pub fn new(buf: &'a mut [u16], center: usize, stride: usize) -> Self {
+        assert!(stride > 0, "stride must be non-zero");
+        assert!(stride <= u32::MAX as usize, "stride {stride} exceeds u32");
+        assert!(
+            center < buf.len(),
+            "cursor anchor {center} outside a buffer of {} samples",
+            buf.len()
+        );
+        Self {
+            buf,
+            center,
+            stride,
+        }
+    }
+
+    /// Sample at `(dx, dy)` relative to the anchor.
+    #[inline(always)]
+    pub fn at(&self, dx: isize, dy: isize) -> u16 {
+        self.buf[idx(self.center, dx, dy, self.stride)]
+    }
+
+    /// Writes the sample at `(dx, dy)` relative to the anchor.
+    #[inline(always)]
+    pub fn set(&mut self, dx: isize, dy: isize, v: u16) {
+        let i = idx(self.center, dx, dy, self.stride);
+        self.buf[i] = v;
+    }
+
+    /// `len` samples of relative row `dy`, starting at relative column `dx0`.
+    #[inline(always)]
+    pub fn row(&self, dy: isize, dx0: isize, len: usize) -> &[u16] {
+        let start = idx(self.center, dx0, dy, self.stride);
+        &self.buf[start..][..len]
+    }
+
+    /// `N` samples of relative row `dy`, starting at relative column `dx0`.
+    #[inline(always)]
+    pub fn row_n<const N: usize>(&self, dy: isize, dx0: isize) -> [u16; N] {
+        let r: &[u16; N] = self.row(dy, dx0, N).try_into().unwrap();
+        *r
+    }
+
+    /// Mutable form of [`row`](Self::row).
+    #[inline(always)]
+    pub fn row_mut(&mut self, dy: isize, dx0: isize, len: usize) -> &mut [u16] {
+        let start = idx(self.center, dx0, dy, self.stride);
+        &mut self.buf[start..][..len]
+    }
+
+    /// A borrowed write cursor rebased by `(dx, dy)`.
+    #[inline(always)]
+    pub fn reborrow(&mut self, dx: isize, dy: isize) -> PlaneCursorMut16<'_> {
+        let center = idx(self.center, dx, dy, self.stride);
+        PlaneCursorMut16 {
+            buf: self.buf,
+            center,
+            stride: self.stride,
+        }
+    }
+
+    /// Samples per row.
+    #[inline(always)]
+    pub fn stride(&self) -> usize {
+        self.stride
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
