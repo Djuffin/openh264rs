@@ -76,6 +76,14 @@ const _: () = {
     assert!(align_of::<ffi::SLevelInfo>() == align_of::<rust_types::SLevelInfo>());
     assert!(size_of::<ffi::SDeliveryStatus>() == size_of::<rust_types::SDeliveryStatus>());
     assert!(align_of::<ffi::SDeliveryStatus>() == align_of::<rust_types::SDeliveryStatus>());
+    assert!(
+        ffi::EVideoFormatType::videoFormatI010.repr
+            == rust_types::EVideoFormatType::videoFormatI010 as i32
+    );
+    assert!(
+        ffi::EVideoFormatType::videoFormatI009.repr
+            == rust_types::EVideoFormatType::videoFormatI009 as i32
+    );
 };
 
 // ---------------------------------------------------------------------------
@@ -854,6 +862,12 @@ pub mod ffi {
         videoFormatYV12 = 24,
         videoFormatInternal = 25,
         videoFormatNV12 = 26,
+        /// Planar 10-bit 4:2:0 YUV (`u16` native-endian, LSB-aligned `[0..=1023]`,
+        /// byte stride `iStride[k] == sample_stride * 2`).
+        videoFormatI010 = 27,
+        /// Planar 9-bit 4:2:0 YUV (`u16` native-endian, LSB-aligned `[0..=511]`,
+        /// byte stride `iStride[k] == sample_stride * 2`).
+        videoFormatI009 = 28,
         videoFormatVFlip = -0x80000000,
     }
 
@@ -2607,6 +2621,150 @@ mod tests {
             assert_eq!(st_frames.len(), 36);
             assert_eq!(mt_frames.len(), 36);
             assert_eq!(mt_frames, st_frames);
+        }
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn cxx_decode_high10_i010_and_i009_planes() {
+        use crate::decoder::bit_stream::TestBitWriter;
+
+        fn build_ipcm_high10_stream(bd: u8, y_val: u16, u_val: u16, v_val: u16) -> Vec<u8> {
+            let bd_minus8 = u32::from(bd - 8);
+            let mut sps = TestBitWriter::new();
+            sps.write_bits(8, 110); // High 10
+            sps.write_bits(8, 0);
+            sps.write_bits(8, 31); // Level 3.1
+            sps.write_ue(0); // sps_id
+            sps.write_ue(1); // chroma_format_idc = 4:2:0
+            sps.write_ue(bd_minus8);
+            sps.write_ue(bd_minus8);
+            sps.write_bits(1, 0); // qpprime_y_zero_transform_bypass
+            sps.write_bits(1, 0); // seq_scaling_matrix_present
+            sps.write_ue(0); // log2_max_frame_num_minus4
+            sps.write_ue(2); // pic_order_cnt_type = 2
+            sps.write_ue(1); // max_num_ref_frames
+            sps.write_bits(1, 0); // gaps
+            sps.write_ue(0); // pic_width_in_mbs_minus1 (16 px)
+            sps.write_ue(0); // pic_height_in_map_units_minus1 (16 px)
+            sps.write_bits(1, 1); // frame_mbs_only_flag
+            sps.write_bits(1, 1); // direct_8x8_inference_flag
+            sps.write_bits(1, 0); // frame_cropping_flag
+            sps.write_bits(1, 0); // vui_parameters_present_flag
+            let sps_nal = sps.into_annexb(0x67);
+
+            let mut pps = TestBitWriter::new();
+            pps.write_ue(0); // pps_id
+            pps.write_ue(0); // sps_id
+            pps.write_bits(1, 0); // CAVLC
+            pps.write_bits(1, 0);
+            pps.write_ue(0);
+            pps.write_ue(0);
+            pps.write_ue(0);
+            pps.write_bits(1, 0);
+            pps.write_bits(2, 0);
+            pps.write_ue(0); // pic_init_qp_minus26 = 0
+            pps.write_ue(0); // pic_init_qs_minus26 = 0
+            pps.write_ue(0); // chroma_qp_index_offset = 0
+            pps.write_bits(3, 0);
+            let pps_nal = pps.into_annexb(0x68);
+
+            let mut idr = TestBitWriter::new();
+            idr.write_ue(0); // first_mb_in_slice
+            idr.write_ue(2); // I_SLICE
+            idr.write_ue(0); // pps_id
+            idr.write_bits(4, 0); // frame_num
+            idr.write_ue(0); // idr_pic_id
+            idr.write_bits(2, 0); // dec_ref_pic_marking
+            idr.write_ue(0); // slice_qp_delta = 0
+            idr.write_ue(25); // I_PCM in I-slice
+            idr.byte_align_zero();
+            for _ in 0..256 {
+                idr.write_bits(i32::from(bd), u32::from(y_val));
+            }
+            for _ in 0..64 {
+                idr.write_bits(i32::from(bd), u32::from(u_val));
+            }
+            for _ in 0..64 {
+                idr.write_bits(i32::from(bd), u32::from(v_val));
+            }
+            let idr_nal = idr.into_annexb(0x65);
+
+            [sps_nal, pps_nal, idr_nal].concat()
+        }
+
+        unsafe {
+            let mut cap: ffi::SDecoderCapability = std::mem::zeroed();
+            assert_eq!(wels_get_decoder_capability(&mut cap), CM_RESULT_SUCCESS);
+            assert_eq!(cap.iProfileIdc, ffi::EProfileIdc::PRO_HIGH10.repr);
+
+            let mut decoder: *mut ISVCDecoder = ptr::null_mut();
+            assert_eq!(
+                wels_create_decoder(&mut decoder),
+                CM_RESULT_SUCCESS as isize
+            );
+            let dec = &mut *decoder;
+            let mut param = ffi::SDecodingParam::default();
+            param.uiTargetDqLayer = u8::MAX;
+            param.eEcActiveIdc = ffi::ERROR_CON_IDC::ERROR_CON_DISABLE;
+            assert_eq!(dec.initialize(&param), CM_RESULT_SUCCESS as isize);
+
+            for (bd, want_fmt, y_val, u_val, v_val) in [
+                (
+                    10u8,
+                    ffi::EVideoFormatType::videoFormatI010.repr,
+                    777u16,
+                    333u16,
+                    666u16,
+                ),
+                (
+                    9u8,
+                    ffi::EVideoFormatType::videoFormatI009.repr,
+                    411u16,
+                    199u16,
+                    305u16,
+                ),
+            ] {
+                let bs = build_ipcm_high10_stream(bd, y_val, u_val, v_val);
+                let mut dst = [ptr::null_mut(); 3];
+                let mut info = ffi::SBufferInfo::default();
+                assert_eq!(
+                    dec.decode_frame_no_delay(
+                        bs.as_ptr(),
+                        bs.len() as i32,
+                        dst.as_mut_ptr(),
+                        &mut info,
+                    ),
+                    ffi::DECODING_STATE::dsErrorFree.repr
+                );
+                assert_eq!(info.iBufferStatus, 1);
+                let sys = &info.UsrData.sSystemBuffer;
+                assert_eq!(sys.iFormat, want_fmt);
+                assert_eq!((sys.iWidth, sys.iHeight), (16, 16));
+                assert!(sys.iStride[0] >= 32 && sys.iStride[0] % 2 == 0);
+                assert!(sys.iStride[1] >= 16 && sys.iStride[1] % 2 == 0);
+
+                // Read native-endian u16 samples via byte-strided plane pointers.
+                let y_stride = sys.iStride[0] as usize;
+                let uv_stride = sys.iStride[1] as usize;
+                for r in 0..16 {
+                    let row = std::slice::from_raw_parts(dst[0].add(r * y_stride), 16 * 2);
+                    for &pair in row.as_chunks::<2>().0 {
+                        assert_eq!(u16::from_ne_bytes(pair), y_val);
+                    }
+                }
+                for (plane, want) in [(dst[1], u_val), (dst[2], v_val)] {
+                    for r in 0..8 {
+                        let row = std::slice::from_raw_parts(plane.add(r * uv_stride), 8 * 2);
+                        for &pair in row.as_chunks::<2>().0 {
+                            assert_eq!(u16::from_ne_bytes(pair), want);
+                        }
+                    }
+                }
+            }
+
+            assert_eq!(dec.uninitialize(), CM_RESULT_SUCCESS as isize);
+            wels_destroy_decoder(decoder);
         }
     }
 }

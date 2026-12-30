@@ -338,6 +338,7 @@ fn concat_nals(parts: &[&[u8]]) -> Vec<u8> {
 }
 
 struct High10SpsCfg {
+    profile_idc: u8,
     sps_id: u32,
     constraint_flags: u8,
     chroma_format_idc: u32,
@@ -355,6 +356,7 @@ struct High10SpsCfg {
 impl Default for High10SpsCfg {
     fn default() -> Self {
         Self {
+            profile_idc: 110,
             sps_id: 0,
             constraint_flags: 0,
             chroma_format_idc: 1,
@@ -373,7 +375,7 @@ impl Default for High10SpsCfg {
 
 fn make_high10_sps(cfg: &High10SpsCfg) -> Vec<u8> {
     let mut w = BitWriter::new();
-    w.write_bits(8, 110); // profile_idc = High 10
+    w.write_bits(8, u32::from(cfg.profile_idc)); // profile_idc (default High 10 = 110)
     w.write_bits(8, u32::from(cfg.constraint_flags));
     w.write_bits(8, 31); // level_idc = 3.1
     w.write_ue(cfg.sps_id);
@@ -844,8 +846,9 @@ fn maybe_check_against_ffmpeg(label: &str, bs: &[u8], pix_fmt: &str, got_bytes: 
         std::ffi::OsStr::new("ffmpeg")
     };
     let tmp_dir = std::env::temp_dir();
-    let in_path = tmp_dir.join(format!("openh264rs_synth_{label}.264"));
-    let out_path = tmp_dir.join(format!("openh264rs_synth_{label}.yuv"));
+    let pid = std::process::id();
+    let in_path = tmp_dir.join(format!("openh264rs_synth_{pid}_{label}.264"));
+    let out_path = tmp_dir.join(format!("openh264rs_synth_{pid}_{label}.yuv"));
     std::fs::write(&in_path, bs).unwrap();
     let status = std::process::Command::new(ff_bin)
         .args([
@@ -1158,7 +1161,7 @@ pub(crate) fn test_h10_synth_monochrome_odd_crop() {
 
     let (_, full_bytes, _) = decode_synth_u16_bytes(&bs_odd, EVideoFormatType::videoFormatI010, false);
     let y_frame_bytes = 30 * 15 * 2;
-    let uv_frame_bytes = (30 / 2) * (15 / 2) * 2 * 2;
+    let uv_frame_bytes = 30usize.div_ceil(2) * 15usize.div_ceil(2) * 2 * 2;
     let frame_stride = y_frame_bytes + uv_frame_bytes;
     assert_eq!(full_bytes.len(), frame_stride * 2);
     for f in 0..2 {
@@ -1167,6 +1170,296 @@ pub(crate) fn test_h10_synth_monochrome_odd_crop() {
             assert_eq!(u16::from_le_bytes(chunk), 512);
         }
     }
+}
+
+#[test]
+pub(crate) fn test_h10_synth_monochrome_1px_crop_st_and_mt() {
+    // 4:0:0 monochrome (`CropUnit = (1, 1)`) permits 1xN, Nx1, and 1x1 cropped frames.
+    // Both ST and MT must emit the frame with `dsErrorFree` and `div_ceil(2)` neutral chroma
+    // (never dropping it or falsely flagging `dsBitstreamError`).
+    for (crop, want_w, want_h) in [
+        ((15u32, 0u32, 0u32, 0u32), 1i32, 16i32),
+        ((0, 0, 15, 0), 16, 1),
+        ((15, 0, 15, 0), 1, 1),
+    ] {
+        let sps = make_high10_sps(&High10SpsCfg {
+            chroma_format_idc: 0,
+            bd_luma_minus8: 2,
+            bd_chroma_minus8: 0,
+            mb_w: 1,
+            mb_h: 1,
+            crop: Some(crop),
+            ..Default::default()
+        });
+        let pps = make_high10_pps(&High10PpsCfg::default());
+        let mut idr = BitWriter::new();
+        idr.write_ue(0);
+        idr.write_ue(2); // I_SLICE
+        idr.write_ue(0);
+        idr.write_bits(4, 0);
+        idr.write_ue(0);
+        idr.write_bits(2, 0);
+        idr.write_se(0);
+        // Monochrome I_PCM: 256 luma samples only (chroma_format_idc == 0).
+        idr.write_ue(25);
+        idr.byte_align_zero();
+        for idx in 0..256u32 {
+            idr.write_bits(10, 200 + idx);
+        }
+        let idr_nal = idr.into_annexb(0x65);
+        let bs = concat_nals(&[&sps, &pps, &idr_nal]);
+
+        for threads in [1i32, 2i32] {
+            let mut dec = Decoder::new();
+            assert_eq!(dec.set_num_of_threads(threads), CM_RESULT_SUCCESS);
+            let mut param = SDecodingParam::default();
+            param.uiTargetDqLayer = u8::MAX;
+            param.eEcActiveIdc = ERROR_CON_IDC::ERROR_CON_DISABLE;
+            param.sVideoProperty.eVideoBsType = VIDEO_BITSTREAM_DEFAULT;
+            assert_eq!(dec.initialize(&param), CM_RESULT_SUCCESS);
+
+            let mut frames = 0usize;
+            let mut check_frame = |dec: &Decoder, st: DECODING_STATE, info: &SBufferInfo| {
+                assert_eq!(
+                    st,
+                    DECODING_STATE::dsErrorFree,
+                    "crop {crop:?}, threads={threads}: unexpected state {st:?}"
+                );
+                if info.iBufferStatus == 1 {
+                    let sys = *info.UsrData.sys();
+                    assert_eq!(sys.iFormat, EVideoFormatType::videoFormatI010 as i32);
+                    assert_eq!((sys.iWidth, sys.iHeight), (want_w, want_h));
+                    let y_rows: Vec<&[u16]> = info.y_rows_u16(dec).collect();
+                    let u_rows: Vec<&[u16]> = info.u_rows_u16(dec).collect();
+                    let v_rows: Vec<&[u16]> = info.v_rows_u16(dec).collect();
+                    assert_eq!(y_rows.len(), want_h as usize);
+                    assert_eq!(u_rows.len(), (want_h as usize).div_ceil(2));
+                    assert_eq!(v_rows.len(), (want_h as usize).div_ceil(2));
+                    for (ry, row) in y_rows.iter().enumerate() {
+                        assert_eq!(row.len(), want_w as usize);
+                        for (rx, &px) in row.iter().enumerate() {
+                            let src_y = crop.2 as usize + ry;
+                            let src_x = crop.0 as usize + rx;
+                            assert_eq!(px, (200 + src_y * 16 + src_x) as u16);
+                        }
+                    }
+                    for row in u_rows.iter().chain(v_rows.iter()) {
+                        assert_eq!(row.len(), (want_w as usize).div_ceil(2));
+                        assert!(row.iter().all(|&s| s == 512));
+                    }
+                    frames += 1;
+                }
+            };
+
+            let mut info = SBufferInfo::default();
+            let st = dec.decode_no_delay(Some(&bs), &mut info);
+            check_frame(&dec, st, &info);
+            dec.set_end_of_stream(true);
+            let mut info2 = SBufferInfo::default();
+            let st2 = dec.decode_no_delay(None, &mut info2);
+            check_frame(&dec, st2, &info2);
+            for _ in 0..dec.frames_remaining() {
+                let mut finfo = SBufferInfo::default();
+                let stf = dec.flush(&mut finfo);
+                check_frame(&dec, stf, &finfo);
+            }
+            assert_eq!(
+                frames, 1,
+                "crop {crop:?}, threads={threads}: frame must not be dropped"
+            );
+            dec.uninitialize();
+        }
+    }
+}
+
+#[test]
+pub(crate) fn test_h10_synth_qp63_4x4_ac_dequant_positions_6_and_14() {
+    // Regression test for `g_kuiDequantCoeff[63][6]` (`QP'Y = 63` / 10-bit `QPY = 51`).
+    // Encodes an I_4x4 MB with non-zero 4x4 AC coefficients at raster indices 6 `(1, 2)`
+    // (zigzag 7) in block 0 and 14 `(3, 2)` (zigzag 14) in block 1 — both have `x & 7 == 6`.
+    // Tests both flat scaling (`seq_scaling_matrix_present_flag = 0`) and a custom 4x4
+    // scaling list (`scale = 17` via `WorkerState::ensure_dequant_tables`).
+    let build_stream = |custom_scaling: bool| -> Vec<u8> {
+        let mut sps_w = BitWriter::new();
+        sps_w.write_bits(8, 110); // High 10
+        sps_w.write_bits(8, 0);
+        sps_w.write_bits(8, 31);
+        sps_w.write_ue(0); // sps_id
+        sps_w.write_ue(1); // chroma_format_idc = 4:2:0
+        sps_w.write_ue(2); // bd_luma_minus8 = 2 (10-bit)
+        sps_w.write_ue(2); // bd_chroma_minus8 = 2 (10-bit)
+        sps_w.write_bits(1, 0); // qpprime_y_zero_transform_bypass
+        if custom_scaling {
+            sps_w.write_bits(1, 1); // seq_scaling_matrix_present_flag = 1
+            // List 0 (Intra 4x4 Y): present = 1, delta_scale = +9 (8 + 9 = 17) then 15x 0.
+            sps_w.write_bits(1, 1);
+            sps_w.write_se(9);
+            for _ in 1..16 {
+                sps_w.write_se(0);
+            }
+            // Lists 1..8: not present.
+            for _ in 1..8 {
+                sps_w.write_bits(1, 0);
+            }
+        } else {
+            sps_w.write_bits(1, 0);
+        }
+        sps_w.write_ue(0); // log2_max_frame_num_minus4
+        sps_w.write_ue(2); // poc_type = 2
+        sps_w.write_ue(1); // max_num_ref_frames
+        sps_w.write_bits(1, 0); // gaps
+        sps_w.write_ue(0); // 1 MB wide
+        sps_w.write_ue(0); // 1 MB tall
+        sps_w.write_bits(1, 1); // frame_mbs_only_flag
+        sps_w.write_bits(1, 1); // direct_8x8_inference_flag
+        sps_w.write_bits(1, 0); // frame_cropping_flag
+        sps_w.write_bits(1, 0); // vui_parameters_present_flag
+        let sps = sps_w.into_annexb(0x67);
+
+        let pps = make_high10_pps(&High10PpsCfg {
+            pic_init_qp_minus26: 25, // SliceQP_Y = 51 -> QP'_Y = 63
+            ..Default::default()
+        });
+
+        let mut idr = BitWriter::new();
+        idr.write_ue(0); // first_mb_in_slice
+        idr.write_ue(2); // I_SLICE
+        idr.write_ue(0); // pps_id
+        idr.write_bits(4, 0); // frame_num
+        idr.write_ue(0); // idr_pic_id
+        idr.write_bits(2, 0); // dec_ref_pic_marking
+        idr.write_se(0); // slice_qp_delta = 0 -> QPY = 51, QP'Y = 63
+        // MB 0: I_4x4 (mb_type = 0)
+        idr.write_ue(0);
+        // 16x prev_intra4x4_pred_mode_flag = 1 -> DC mode on all 16 4x4 blocks.
+        idr.write_bits(16, 0xFFFF);
+        idr.write_ue(0); // intra_chroma_pred_mode = DC
+        idr.write_ue(29); // g_kuiIntra4x4CbpTable[29] == 1 (only top-left 8x8 luma coded)
+        idr.write_se(0); // mb_qp_delta = 0
+        // Block 0 (nC = 0): TotalCoeff=1, T1=1 (`01`), sign=+1 (`0`), total_zeros=7 (`000011`)
+        // -> zigzag index 7 == raster index 6 `(row 1, col 2)`.
+        idr.write_bits(2, 0b01);
+        idr.write_bits(1, 0);
+        idr.write_bits(6, 0b000011);
+        // Block 1 (nA=1, nB=unavail -> nC=1 in 0..2): TotalCoeff=1, T1=1 (`01`), sign=-1 (`1`),
+        // total_zeros=14 (`000000010`) -> zigzag index 14 == raster index 14 `(row 3, col 2)`.
+        idr.write_bits(2, 0b01);
+        idr.write_bits(1, 1);
+        idr.write_bits(9, 0b000000010);
+        // Block 2 (nC=1): TotalCoeff=0 (`1`). Block 3 (nC=1): TotalCoeff=0 (`1`).
+        idr.write_bits(2, 0b11);
+        let idr_nal = idr.into_annexb(0x65);
+
+        concat_nals(&[&sps, &pps, &idr_nal])
+    };
+
+    for (label, custom_scaling, expected_sha1) in [
+        (
+            "qp63_4x4_ac_flat",
+            false,
+            "a4a709305fccb621c72faa7e0838633ecc54e085",
+        ),
+        (
+            "qp63_4x4_ac_custom_cqm",
+            true,
+            "6811076b82bcbfc4c9e8e26698213a87555aa027",
+        ),
+    ] {
+        let bs = build_stream(custom_scaling);
+        let (frames, bytes, dims) =
+            decode_synth_u16_bytes(&bs, EVideoFormatType::videoFormatI010, false);
+        assert_eq!(frames, 1, "{label}");
+        assert_eq!(dims, vec![(16, 16)], "{label}");
+        let y00 = u16::from_le_bytes([bytes[0], bytes[1]]);
+        assert_ne!(y00, 512, "{label}: expected non-zero residual in block 0");
+        assert_eq!(sha1_hex(&bytes), expected_sha1, "{label}");
+        maybe_check_against_ffmpeg(label, &bs, "yuv420p10le", &bytes);
+    }
+}
+
+#[test]
+pub(crate) fn test_h10_synth_out_of_order_pps_before_sps_reused_id() {
+    // Mid-stream switch from 8-bit (`sps_id = 0`) to 10-bit (`sps_id = 0`) where the new
+    // 10-bit PPS (`pic_init_qp = -12`) arrives BEFORE the new 10-bit SPS.
+    let sps8 = make_high10_sps(&High10SpsCfg {
+        profile_idc: 100, // 8-bit High
+        bd_luma_minus8: 0,
+        bd_chroma_minus8: 0,
+        mb_w: 1,
+        mb_h: 1,
+        ..Default::default()
+    });
+    let pps8 = make_high10_pps(&High10PpsCfg {
+        pic_init_qp_minus26: 0, // iPicInitQp = 26
+        ..Default::default()
+    });
+    let mut idr8 = BitWriter::new();
+    idr8.write_ue(0);
+    idr8.write_ue(2);
+    idr8.write_ue(0);
+    idr8.write_bits(4, 0);
+    idr8.write_ue(0);
+    idr8.write_bits(2, 0);
+    idr8.write_se(0);
+    write_ipcm_mb_cavlc(&mut idr8, 25, 8, 1, 140, 110, 160);
+    let idr8_nal = idr8.into_annexb(0x65);
+
+    let pps10 = make_high10_pps(&High10PpsCfg {
+        pic_init_qp_minus26: -38, // iPicInitQp = -12 (invalid for 8-bit, valid for 10-bit)
+        ..Default::default()
+    });
+    let sps10 = make_high10_sps(&High10SpsCfg {
+        bd_luma_minus8: 2,
+        bd_chroma_minus8: 2,
+        mb_w: 1,
+        mb_h: 1,
+        ..Default::default()
+    });
+    let mut idr10 = BitWriter::new();
+    idr10.write_ue(0);
+    idr10.write_ue(2);
+    idr10.write_ue(0);
+    idr10.write_bits(4, 0);
+    idr10.write_ue(1);
+    idr10.write_bits(2, 0);
+    idr10.write_se(0);
+    write_ipcm_mb_cavlc(&mut idr10, 25, 10, 1, 700, 400, 600);
+    let idr10_nal = idr10.into_annexb(0x65);
+
+    let mut dec = Decoder::new();
+    let mut param = SDecodingParam::default();
+    param.uiTargetDqLayer = u8::MAX;
+    param.eEcActiveIdc = ERROR_CON_IDC::ERROR_CON_DISABLE;
+    param.sVideoProperty.eVideoBsType = VIDEO_BITSTREAM_DEFAULT;
+    assert_eq!(dec.initialize(&param), CM_RESULT_SUCCESS);
+
+    let au0 = concat_nals(&[&sps8, &pps8, &idr8_nal]);
+    let mut info0 = SBufferInfo::default();
+    assert_eq!(
+        dec.decode_no_delay(Some(&au0), &mut info0),
+        DECODING_STATE::dsErrorFree
+    );
+    assert_eq!(info0.iBufferStatus, 1);
+    assert_eq!(
+        info0.UsrData.sys().iFormat,
+        EVideoFormatType::videoFormatI420 as i32
+    );
+    assert_eq!(info0.y_rows(&dec).next().unwrap()[0], 140);
+
+    // Out-of-order: 10-bit PPS arrives BEFORE 10-bit SPS while stale 8-bit SPS 0 is loaded.
+    let au1 = concat_nals(&[&pps10, &sps10, &idr10_nal]);
+    let mut info1 = SBufferInfo::default();
+    assert_eq!(
+        dec.decode_no_delay(Some(&au1), &mut info1),
+        DECODING_STATE::dsErrorFree
+    );
+    assert_eq!(info1.iBufferStatus, 1);
+    assert_eq!(
+        info1.UsrData.sys().iFormat,
+        EVideoFormatType::videoFormatI010 as i32
+    );
+    assert_eq!(info1.y_rows_u16(&dec).next().unwrap()[0], 700);
+    dec.uninitialize();
 }
 
 #[test]

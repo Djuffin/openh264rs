@@ -150,7 +150,7 @@ pub fn stamp_dst_planes_reader(
         let pic_w = usize::try_from(pic.width_px()).ok()?;
         let pic_h = usize::try_from(pic.height_px()).ok()?;
 
-        let (uv_w, uv_h) = (w / 2, h / 2);
+        let (uv_w, uv_h) = (w.div_ceil(2), h.div_ceil(2));
         if w == 0
             || h == 0
             || uv_w == 0
@@ -575,6 +575,31 @@ mod miri_tests {
         info.UsrData.sys_mut().iWidth = 15;
         info.UsrData.sys_mut().iHeight = 15;
         assert!(stamp_dst_planes_reader(&reader, &mono_crop, &mut pp_dst, &mut info).is_some());
+
+        // Extreme 1-pixel-wide / 1-pixel-tall / 1x1 monochrome crops (including the
+        // bottom-right corner at (31, 31)) stamp cleanly with `div_ceil(2)` chroma extents.
+        for (l, r, t, b, w, h, expected_y0) in [
+            (31, 0, 0, 0, 1, 32, None),
+            (0, 0, 31, 0, 32, 1, None),
+            (31, 0, 31, 0, 1, 1, Some(1023u16)),
+        ] {
+            let edge_crop = SPosOffset {
+                iLeftOffset: l,
+                iRightOffset: r,
+                iTopOffset: t,
+                iBottomOffset: b,
+            };
+            info.iBufferStatus = 1;
+            info.UsrData.sys_mut().iWidth = w;
+            info.UsrData.sys_mut().iHeight = h;
+            let hnd = stamp_dst_planes_reader(&reader, &edge_crop, &mut pp_dst, &mut info)
+                .expect("1px monochrome crop must stamp");
+            assert_eq!(info.iBufferStatus, 1);
+            if let Some(want) = expected_y0 {
+                let p = hnd.pic.finalized_planes_u16().expect("u16 planes");
+                assert_eq!(p[0][hnd.offsets[0]], want);
+            }
+        }
     }
 }
 

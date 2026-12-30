@@ -2103,7 +2103,7 @@ pub fn ParseSps(
             return ERR_INVALID_PARAMETERS;
         }
         let crop_right = uiCode;
-        if crop_left.saturating_add(crop_right) > max_crop_x {
+        if crop_left.saturating_add(crop_right) >= max_crop_x {
             return GENERATE_ERROR_NO(ERR_LEVEL_PARAM_SETS, ERR_INFO_INVALID_CROPPING_DATA);
         }
         pSubsetSps.sSps.sFrameCrop.iLeftOffset = crop_left as i32;
@@ -2118,7 +2118,7 @@ pub fn ParseSps(
             return ERR_INVALID_PARAMETERS;
         }
         let crop_bottom = uiCode;
-        if crop_top.saturating_add(crop_bottom) > max_crop_y {
+        if crop_top.saturating_add(crop_bottom) >= max_crop_y {
             return GENERATE_ERROR_NO(ERR_LEVEL_PARAM_SETS, ERR_INFO_INVALID_CROPPING_DATA);
         }
         pSubsetSps.sSps.sFrameCrop.iTopOffset = crop_top as i32;
@@ -2381,26 +2381,15 @@ pub fn ParsePps(
     pPps.uiWeightedBipredIdc = uiCode as u8;
 
     // ITU-T H.264 Clause 7.4.2.2: pic_init_qp_minus26 in [-(26 + QpBdOffsetY), +25],
-    // so iPicInitQp in [-QpBdOffsetY, 51]. Enforce the exact bound when the referenced
-    // SPS is already available; otherwise allow down to High 10's -12 and re-validate
-    // against the active SPS in `ParseSliceHeaderSyntaxs`.
-    let sps_idx = pPps.iSpsId as usize;
-    let min_pic_init_qp = if pCtx.sSpsPpsCtx.bSpsAvailFlags[sps_idx] {
-        pCtx.sSpsPpsCtx.sSpsBuffer[sps_idx]
-            .as_deref()
-            .map_or(PPS_PIC_INIT_QP_MIN_HIGH10, SSps::min_qp_y)
-    } else if pCtx.sSpsPpsCtx.bSubspsAvailFlags[sps_idx] {
-        pCtx.sSpsPpsCtx.sSubsetSpsBuffer[sps_idx]
-            .as_deref()
-            .map_or(PPS_PIC_INIT_QP_MIN_HIGH10, |sub| sub.sSps.min_qp_y())
-    } else {
-        PPS_PIC_INIT_QP_MIN_HIGH10
-    };
+    // so iPicInitQp in [-QpBdOffsetY, 51]. Always allow down to High 10's -12 here so
+    // an out-of-order PPS arriving before an updated SPS on a reused `sps_id` is not
+    // rejected against a stale 8-bit SPS; `ParseSliceHeaderSyntaxs` enforces the exact
+    // `sps.min_qp_y()` bound against the active SPS when a slice activates this PPS.
     if BsGetSe(buf, pBsAux, &mut iCode) != ERR_NONE {
         return ERR_INVALID_PARAMETERS;
     }
     pPps.iPicInitQp = PIC_INIT_QP_OFFSET.saturating_add(iCode);
-    if pPps.iPicInitQp < min_pic_init_qp || pPps.iPicInitQp > PPS_PIC_INIT_QP_QS_MAX {
+    if pPps.iPicInitQp < PPS_PIC_INIT_QP_MIN_HIGH10 || pPps.iPicInitQp > PPS_PIC_INIT_QP_QS_MAX {
         return GENERATE_ERROR_NO(ERR_LEVEL_PARAM_SETS, ERR_INFO_INVALID_PIC_INIT_QP);
     }
 
@@ -3602,20 +3591,82 @@ mod au_list_tests {
             expected_unsup
         );
 
-        // 5. PPS pic_init_qp bounds against known 8/9/10-bit SPS and unknown SPS.
+        // 5. PPS pic_init_qp bounds: ParsePps allows High 10's full [-12, 51] range even
+        //    when an earlier 8-bit SPS occupies `sps_id` (supporting out-of-order mid-stream
+        //    PPS -> SPS updates on a reused `sps_id`); exact per-SPS `min_qp_y()` validation
+        //    happens at slice activation in `ParseSliceHeaderSyntaxs`.
         let expected_bad_qp =
             GENERATE_ERROR_NO(ERR_LEVEL_PARAM_SETS, ERR_INFO_INVALID_PIC_INIT_QP);
-        // 8-bit SPS 0: 0 ok, -1 rejected
-        assert_eq!(parse_pps_with_init_qp(&mut ctx, 0, 0), ERR_NONE);
-        assert_eq!(parse_pps_with_init_qp(&mut ctx, 0, -1), expected_bad_qp);
-        // 9-bit SPS 1: -6 ok, -7 rejected
-        assert_eq!(parse_pps_with_init_qp(&mut ctx, 1, -6), ERR_NONE);
-        assert_eq!(parse_pps_with_init_qp(&mut ctx, 1, -7), expected_bad_qp);
-        // 10-bit SPS 2: -12 ok, -13 rejected
-        assert_eq!(parse_pps_with_init_qp(&mut ctx, 2, -12), ERR_NONE);
-        assert_eq!(parse_pps_with_init_qp(&mut ctx, 2, -13), expected_bad_qp);
-        // Unloaded SPS 10: -12 deferred to slice header, -13 rejected immediately
-        assert_eq!(parse_pps_with_init_qp(&mut ctx, 10, -12), ERR_NONE);
-        assert_eq!(parse_pps_with_init_qp(&mut ctx, 10, -13), expected_bad_qp);
+        for sps_id in [0u32, 1, 2, 10] {
+            assert_eq!(parse_pps_with_init_qp(&mut ctx, sps_id, 0), ERR_NONE);
+            assert_eq!(parse_pps_with_init_qp(&mut ctx, sps_id, -12), ERR_NONE);
+            assert_eq!(parse_pps_with_init_qp(&mut ctx, sps_id, 51), ERR_NONE);
+            assert_eq!(
+                parse_pps_with_init_qp(&mut ctx, sps_id, -13),
+                expected_bad_qp
+            );
+            assert_eq!(
+                parse_pps_with_init_qp(&mut ctx, sps_id, 52),
+                expected_bad_qp
+            );
+        }
+
+        // 6. Clause 7.4.2.1.1 strict cropping bounds (`crop_l + crop_r < max_crop_x`,
+        //    `crop_t + crop_b < max_crop_y`): full-frame crops producing 0 width or 0 height
+        //    are rejected in `ParseSps`, while leaving 1 crop unit (2x2 for 4:2:0, 1x1 for
+        //    4:0:0) is accepted.
+        let expected_bad_crop =
+            GENERATE_ERROR_NO(ERR_LEVEL_PARAM_SETS, ERR_INFO_INVALID_CROPPING_DATA);
+        // 4:2:0 16x16 (`max_crop_x = max_crop_y = 8`)
+        assert_eq!(
+            parse_sps(
+                &mut ctx,
+                build_high_sps(PRO_HIGH10, 0, 31, 7, 1, 2, 2, false, Some((8, 0, 0, 0)))
+            ),
+            expected_bad_crop
+        );
+        assert_eq!(
+            parse_sps(
+                &mut ctx,
+                build_high_sps(PRO_HIGH10, 0, 31, 7, 1, 2, 2, false, Some((4, 4, 0, 0)))
+            ),
+            expected_bad_crop
+        );
+        assert_eq!(
+            parse_sps(
+                &mut ctx,
+                build_high_sps(PRO_HIGH10, 0, 31, 7, 1, 2, 2, false, Some((0, 0, 3, 5)))
+            ),
+            expected_bad_crop
+        );
+        assert_eq!(
+            parse_sps(
+                &mut ctx,
+                build_high_sps(PRO_HIGH10, 0, 31, 7, 1, 2, 2, false, Some((7, 0, 7, 0)))
+            ),
+            ERR_NONE
+        );
+        // 4:0:0 monochrome 16x16 (`max_crop_x = max_crop_y = 16`)
+        assert_eq!(
+            parse_sps(
+                &mut ctx,
+                build_high_sps(PRO_HIGH10, 0, 31, 8, 0, 2, 0, false, Some((15, 1, 0, 0)))
+            ),
+            expected_bad_crop
+        );
+        assert_eq!(
+            parse_sps(
+                &mut ctx,
+                build_high_sps(PRO_HIGH10, 0, 31, 8, 0, 2, 0, false, Some((0, 0, 0, 16)))
+            ),
+            expected_bad_crop
+        );
+        assert_eq!(
+            parse_sps(
+                &mut ctx,
+                build_high_sps(PRO_HIGH10, 0, 31, 8, 0, 2, 0, false, Some((15, 0, 15, 0)))
+            ),
+            ERR_NONE
+        );
     }
 }

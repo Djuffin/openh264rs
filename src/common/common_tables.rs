@@ -256,5 +256,39 @@ pub const g_kuiDequantCoeff: [[u16; 8]; 64] = [
     /* 60 */ [10240, 13312, 10240, 13312, 13312, 16384, 13312, 16384],
     /* 61 */ [11264, 14336, 11264, 14336, 14336, 18432, 14336, 18432],
     /* 62 */ [13312, 16384, 13312, 16384, 16384, 20480, 16384, 20480],
-    /* 63 */ [14336, 18432, 14336, 18432, 18432, 23552, 14336, 23552],
+    /* 63 */ [14336, 18432, 14336, 18432, 18432, 23552, 18432, 23552],
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::g_kuiDequantCoeff;
+
+    #[test]
+    fn dequant_coeff_table_matches_h264_table_8_14_for_all_64_qps() {
+        // ITU-T H.264 Table 8-14 v(m, 0..3) for m = qp % 6:
+        //   pos (0,0)/(0,2): v(m, 0) -> cols 0, 2
+        //   pos (1,1)/(1,3): v(m, 1) -> cols 5, 7
+        //   remaining pos:   v(m, 2) -> cols 1, 3, 4, 6
+        const BASE_V: [[u16; 3]; 6] = [
+            [10, 16, 13],
+            [11, 18, 14],
+            [13, 20, 16],
+            [14, 23, 18],
+            [16, 25, 20],
+            [18, 29, 23],
+        ];
+        const COL_CLASS: [usize; 8] = [0, 2, 0, 2, 2, 1, 2, 1];
+
+        for qp in 0..64 {
+            let m = qp % 6;
+            let shift = qp / 6;
+            for (col, &cls) in COL_CLASS.iter().enumerate() {
+                let expected = BASE_V[m][cls] << shift;
+                assert_eq!(
+                    g_kuiDequantCoeff[qp][col], expected,
+                    "g_kuiDequantCoeff[{qp}][{col}] mismatch"
+                );
+            }
+        }
+    }
+}

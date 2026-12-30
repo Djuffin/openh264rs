@@ -358,7 +358,7 @@ pub(crate) fn update_dec_stat_from_qp_stats(
         return;
     }
 
-    if pDecStat.iAvgLumaQp == -1 {
+    if pDecStat.uiDecodedFrameCount == 0 && pDecStat.iAvgLumaQp == -1 {
         pDecStat.iAvgLumaQp = 0;
     }
 
@@ -6522,5 +6522,86 @@ mod tests {
         assert_eq!(parse_idr_slice_qp(8, 0, 0), (ERR_NONE, 0));
         assert_eq!(parse_idr_slice_qp(8, 0, -1).0, expected_bad_qp);
         assert_eq!(parse_idr_slice_qp(8, -6, 10).0, expected_bad_qp);
+    }
+
+    #[test]
+    fn update_dec_stat_negative_avg_luma_qp_does_not_collide_with_sentinel() {
+        // First-frame sentinel `-1` still resets to `0` when the initial frame has no QP.
+        let mut stat0 = SDecoderStatistics::default();
+        stat0.iAvgLumaQp = -1;
+        update_dec_stat_from_qp_stats(
+            &mut stat0,
+            true,
+            false,
+            Some(FrameQpStats {
+                frame_avg_qp: None,
+                idr_flag: true,
+            }),
+            true,
+            true,
+        );
+        assert_eq!(stat0.iAvgLumaQp, 0);
+
+        // Once decoded frames exist, a legitimate High 10 running average of `-1` must be
+        // preserved across subsequent frames instead of resetting to `0`.
+        let mut stat = SDecoderStatistics::default();
+        stat.iAvgLumaQp = -1;
+        update_dec_stat_from_qp_stats(
+            &mut stat,
+            true,
+            false,
+            Some(FrameQpStats {
+                frame_avg_qp: Some(-1),
+                idr_flag: true,
+            }),
+            true,
+            true,
+        );
+        assert_eq!(stat.iAvgLumaQp, -1);
+        stat.uiDecodedFrameCount = 1;
+
+        // Frame 2 also at QP -1: running average stays -1 (not (0*1 + -1)/2 == 0).
+        update_dec_stat_from_qp_stats(
+            &mut stat,
+            true,
+            false,
+            Some(FrameQpStats {
+                frame_avg_qp: Some(-1),
+                idr_flag: false,
+            }),
+            true,
+            true,
+        );
+        assert_eq!(stat.iAvgLumaQp, -1);
+        stat.uiDecodedFrameCount = 2;
+
+        // Frame 3 with `None` (e.g. I_PCM-only frame): preserves -1 instead of resetting to 0.
+        update_dec_stat_from_qp_stats(
+            &mut stat,
+            true,
+            false,
+            Some(FrameQpStats {
+                frame_avg_qp: None,
+                idr_flag: false,
+            }),
+            true,
+            true,
+        );
+        assert_eq!(stat.iAvgLumaQp, -1);
+        stat.uiDecodedFrameCount = 3;
+
+        // Frame 4 at QP -5: ((-1 * 3) + -5) / 4 = -2.
+        update_dec_stat_from_qp_stats(
+            &mut stat,
+            true,
+            false,
+            Some(FrameQpStats {
+                frame_avg_qp: Some(-5),
+                idr_flag: false,
+            }),
+            true,
+            true,
+        );
+        assert_eq!(stat.iAvgLumaQp, -2);
     }
 }
