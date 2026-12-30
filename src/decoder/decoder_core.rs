@@ -492,7 +492,7 @@ pub(crate) fn capture_ec_snapshot(
                 .as_ref()
                 .map(|e| (e.pic.clone(), e.frame_poc))
         }),
-        frame_crop: active_sps(&pCtx.sSpsPpsCtx, pCtx.active_sps).map(|s| s.sFrameCrop),
+        frame_crop: active_sps(&pCtx.sSpsPpsCtx, pCtx.active_sps).map(|s| s.frame_crop_pixels()),
         cur_frame_poc,
         cur_idr_flag,
         copy_installed: pCtx.sCopyFunc.bInstalled,
@@ -1259,6 +1259,15 @@ pub fn GetTargetRefListSize(pCtx: &mut SWelsDecoderContext) -> i32 {
 }
 
 pub fn SyncPictureResolutionExt(pCtx: &mut SWelsDecoderContext, iWidth: u32, iHeight: u32) -> i32 {
+    if active_sps(&pCtx.sSpsPpsCtx, pCtx.active_sps).is_some_and(SSps::is_high_bit_depth) {
+        // Temporary guard until M3 adds `Bit16` picture planes and >8-bit scalar kernels.
+        pCtx.pPicBuff = None;
+        pCtx.bHaveGotMemory = false;
+        pCtx.inline_partial = None;
+        pCtx.iErrorCode |= dsBitstreamError;
+        return GENERATE_ERROR_NO(ERR_LEVEL_PARAM_SETS, ERR_INFO_UNSUPPORTED_NON_BASELINE);
+    }
+
     let iPicWidth = (iWidth << 4) as i32;
     let iPicHeight = (iHeight << 4) as i32;
     let iPicBufSize = GetTargetRefListSize(pCtx);
@@ -1448,16 +1457,9 @@ pub(crate) fn finish_frame_construction_common(
     }
 
     let crop = effective_crop.unwrap_or(pCtx.sFrameCrop);
-    let kiActualWidth = kiWidth.saturating_sub(
-        crop.iLeftOffset
-            .saturating_add(crop.iRightOffset)
-            .saturating_mul(2),
-    );
-    let kiActualHeight = kiHeight.saturating_sub(
-        crop.iTopOffset
-            .saturating_add(crop.iBottomOffset)
-            .saturating_mul(2),
-    );
+    let kiActualWidth = kiWidth.saturating_sub(crop.iLeftOffset.saturating_add(crop.iRightOffset));
+    let kiActualHeight =
+        kiHeight.saturating_sub(crop.iTopOffset.saturating_add(crop.iBottomOffset));
     if crop.iLeftOffset < 0
         || crop.iRightOffset < 0
         || crop.iTopOffset < 0
@@ -1595,7 +1597,8 @@ pub(crate) fn decode_frame_construction(
             )
         };
         if pCtx.bNewSeqBegin {
-            let sFrameCrop = sps_of(&pCtx.sSpsPpsCtx, last_sps_ref).map(|sps| sps.sFrameCrop);
+            let sFrameCrop =
+                sps_of(&pCtx.sSpsPpsCtx, last_sps_ref).map(|sps| sps.frame_crop_pixels());
             if let Some(sFrameCrop) = sFrameCrop {
                 pCtx.sFrameCrop = sFrameCrop;
             }
@@ -1605,10 +1608,9 @@ pub(crate) fn decode_frame_construction(
                 pCtx.iIgnoredErrorInfoPacketCount = 0;
             }
         }
-        let kiActualWidth =
-            kiWidth - (pCtx.sFrameCrop.iLeftOffset + pCtx.sFrameCrop.iRightOffset) * 2;
+        let kiActualWidth = kiWidth - (pCtx.sFrameCrop.iLeftOffset + pCtx.sFrameCrop.iRightOffset);
         let kiActualHeight =
-            kiHeight - (pCtx.sFrameCrop.iTopOffset + pCtx.sFrameCrop.iBottomOffset) * 2;
+            kiHeight - (pCtx.sFrameCrop.iTopOffset + pCtx.sFrameCrop.iBottomOffset);
         let qp_stats = compute_frame_qp_stats(
             pCtx.pParam.eEcActiveIdc == ERROR_CON_DISABLE,
             &pCtx.inline_worker.dq,
@@ -1633,11 +1635,10 @@ pub(crate) fn decode_frame_construction(
         }
         if pCtx.iErrorCode == dsErrorFree {
             let sps_dims = active_sps(&pCtx.sSpsPpsCtx, pCtx.active_sps).map(|sps| {
+                let crop = sps.frame_crop_pixels();
                 (
-                    (sps.iMbWidth as i32) * 16
-                        - ((sps.sFrameCrop.iLeftOffset + sps.sFrameCrop.iRightOffset) << 1),
-                    (sps.iMbHeight as i32) * 16
-                        - ((sps.sFrameCrop.iTopOffset + sps.sFrameCrop.iBottomOffset) << 1),
+                    (sps.iMbWidth as i32) * 16 - (crop.iLeftOffset + crop.iRightOffset),
+                    (sps.iMbHeight as i32) * 16 - (crop.iTopOffset + crop.iBottomOffset),
                 )
             });
             // The IDR SPS/PPS prepend, the two capacity checks, `ExpandBsLenBuffer`,
@@ -1842,7 +1843,7 @@ pub(crate) fn decode_frame_construction(
     );
     let b_new_seq_begin = pCtx.bNewSeqBegin;
     let update_ctx_crop = if b_new_seq_begin {
-        sps_of(&pCtx.sSpsPpsCtx, last_sps_ref).map(|sps| sps.sFrameCrop)
+        sps_of(&pCtx.sSpsPpsCtx, last_sps_ref).map(|sps| sps.frame_crop_pixels())
     } else {
         None
     };
@@ -3034,10 +3035,14 @@ fn parse_slice_header_into(
             return ERR_INFO_INVALID_ACCESS;
         }
         pSliceHeadExt.sSliceHeader.iSliceQpDelta = iCode;
+        let min_qp = sps!().min_qp_y();
+        if pps!().iPicInitQp < min_qp {
+            return GENERATE_ERROR_NO(ERR_LEVEL_SLICE_HEADER, ERR_INFO_INVALID_QP);
+        }
         let Some(slice_qp) = pps!().iPicInitQp.checked_add(iCode) else {
             return GENERATE_ERROR_NO(ERR_LEVEL_SLICE_HEADER, ERR_INFO_INVALID_QP);
         };
-        if !(0..=51).contains(&slice_qp) {
+        if !(min_qp..=51).contains(&slice_qp) {
             return GENERATE_ERROR_NO(ERR_LEVEL_SLICE_HEADER, ERR_INFO_INVALID_QP);
         }
         pSliceHeadExt.sSliceHeader.iSliceQp = slice_qp;
@@ -3943,7 +3948,7 @@ pub fn AllocPicBuffOnNewSeqBegin(pCtx: &mut SWelsDecoderContext) -> i32 {
     };
     pCtx.active_sps = geom.active_sps;
     pCtx.sFrameCrop = active_sps(&pCtx.sSpsPpsCtx, geom.active_sps)
-        .map_or(SPosOffset::default(), |sps| sps.sFrameCrop);
+        .map_or(SPosOffset::default(), |sps| sps.frame_crop_pixels());
 
     WelsResetRefPic(pCtx);
 
@@ -6428,5 +6433,84 @@ mod tests {
         assert_eq!(pp_dst, [std::ptr::null(); 3]);
         assert_eq!(dst_info.pDst, [std::ptr::null(); 3]);
         assert!(ctx.last_output_pic.is_none());
+    }
+
+    #[test]
+    fn parse_slice_header_high10_negative_qp_bounds() {
+        use crate::decoder::bit_stream::TestBitWriter;
+        use crate::decoder::parameter_sets::PRO_HIGH10;
+        use std::sync::Arc;
+
+        let write_se = |bs: &mut TestBitWriter, v: i32| {
+            let code_num = if v <= 0 {
+                (-2 * v) as u32
+            } else {
+                (2 * v - 1) as u32
+            };
+            bs.write_ue(code_num);
+        };
+
+        let parse_idr_slice_qp = |bit_depth: u8, pic_init_qp: i32, slice_qp_delta: i32| -> (i32, i32) {
+            let mut ctx = SWelsDecoderContext::new_boxed();
+            let mut sps = SSps::default();
+            sps.iSpsId = 0;
+            sps.uiProfileIdc = PRO_HIGH10;
+            sps.uiLevelIdc = 31;
+            sps.uiChromaFormatIdc = 1;
+            sps.uiChromaArrayType = 1;
+            sps.uiBitDepthLuma = bit_depth;
+            sps.uiBitDepthChroma = bit_depth;
+            sps.uiLog2MaxFrameNum = 4;
+            sps.uiPocType = 2;
+            sps.iNumRefFrames = 1;
+            sps.iMbWidth = 1;
+            sps.iMbHeight = 1;
+            sps.uiTotalMbCount = 1;
+            sps.bFrameMbsOnlyFlag = true;
+            ctx.sSpsPpsCtx.sSpsBuffer[0] = Some(Arc::new(sps));
+            ctx.sSpsPpsCtx.bSpsAvailFlags[0] = true;
+
+            let mut pps = SPps::default();
+            pps.iPpsId = 0;
+            pps.iSpsId = 0;
+            pps.iPicInitQp = pic_init_qp;
+            ctx.sSpsPpsCtx.sPpsBuffer[0] = Some(Arc::new(pps));
+            ctx.sSpsPpsCtx.bPpsAvailFlags[0] = true;
+
+            let mut bs = TestBitWriter::new();
+            bs.write_ue(0); // first_mb_in_slice
+            bs.write_ue(7); // slice_type = I
+            bs.write_ue(0); // pps_id
+            bs.write_bits(4, 0); // frame_num
+            bs.write_ue(0); // idr_pic_id
+            bs.write_bits(2, 0); // no_output_of_prior_pics, long_term_ref
+            write_se(&mut bs, slice_qp_delta);
+
+            let mut cur = bs.into_cursor(&mut ctx.sRawData);
+            let mut hdr_ext = SNalUnitHeaderExt::default();
+            hdr_ext.sNalUnitHeader.eNalUnitType = NAL_UNIT_CODED_SLICE_IDR;
+            hdr_ext.sNalUnitHeader.uiNalRefIdc = 3;
+            hdr_ext.bIdrFlag = true;
+            let mut sh_ext = SSliceHeaderExt::default();
+            let ret = parse_slice_header_into(&mut ctx, 0, &mut cur, false, &mut sh_ext, &mut hdr_ext);
+            (ret, sh_ext.sSliceHeader.iSliceQp)
+        };
+
+        let expected_bad_qp = GENERATE_ERROR_NO(ERR_LEVEL_SLICE_HEADER, ERR_INFO_INVALID_QP);
+
+        // 10-bit: SliceQPY = -12 allowed, -13 rejected.
+        assert_eq!(parse_idr_slice_qp(10, -12, 0), (ERR_NONE, -12));
+        assert_eq!(parse_idr_slice_qp(10, 0, -12), (ERR_NONE, -12));
+        assert_eq!(parse_idr_slice_qp(10, -12, -1).0, expected_bad_qp);
+
+        // 9-bit: SliceQPY = -6 allowed, -7 rejected.
+        assert_eq!(parse_idr_slice_qp(9, -6, 0), (ERR_NONE, -6));
+        assert_eq!(parse_idr_slice_qp(9, -6, -1).0, expected_bad_qp);
+
+        // 8-bit: SliceQPY = 0 allowed; negative pic_init_qp (e.g. PPS parsed before 8-bit SPS)
+        // is rejected even if slice_qp_delta would push slice_qp >= 0.
+        assert_eq!(parse_idr_slice_qp(8, 0, 0), (ERR_NONE, 0));
+        assert_eq!(parse_idr_slice_qp(8, 0, -1).0, expected_bad_qp);
+        assert_eq!(parse_idr_slice_qp(8, -6, 10).0, expected_bad_qp);
     }
 }

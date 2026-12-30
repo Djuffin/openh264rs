@@ -3260,10 +3260,9 @@ fn DecodeMbCavlcPcm(
 
         pBs.set_pos(iPcmStart + 384);
 
-        // step 3: update QP and non-zero counts (Rec. 9.2.1: for PCM, nzc = 16)
-        *dq.grid.luma_qp.get_mut(iMbXy) = 0;
-        dq.grid.chroma_qp.get_mut(iMbXy)[0] = 0;
-        dq.grid.chroma_qp.get_mut(iMbXy)[1] = 0;
+        // step 3: update QP and non-zero counts (Rec. 9.2.1: for PCM, nzc = 16).
+        // Clause 8.7.2: luma deblocking QPY = 0; chroma deblocking QPC derived from QPY = 0.
+        set_mb_luma_and_chroma_qp(pCtx, dq, iMbXy, 0);
         let pNzc = dq.grid.nzc.get_mut(iMbXy);
         pNzc.fill(16);
         let ret = crate::decoder::bit_stream::InitReadBits(buf, pBs, 0);
@@ -3309,22 +3308,36 @@ fn should_parse_transform_size_8x8_flag(
         && (!IS_DIRECT(mb_type) || direct_8x8_inference_flag)
 }
 
-/// Stores `luma_qp` for macroblock `iMbXy` and derives both chroma QPs via the active
-/// slice PPS's `iChromaQpIndexOffset` and `g_kuiChromaQpTable`.
+/// Derives chroma QPs (`[QPC_Cb, QPC_Cr]`) from `luma_qp` (`QPY`), PPS
+/// `chroma_qp_index_offset` / `second_chroma_qp_index_offset`, and `QpBdOffsetC`
+/// per ITU-T H.264 Clause 8.5.8 (Eq. 8-314 & Table 8-15).
 #[inline(always)]
-fn set_mb_luma_and_chroma_qp(
+pub(crate) fn derive_chroma_qp(luma_qp: i32, offsets: [i32; 2], qp_bd_offset_c: i32) -> [i8; 2] {
+    let min_qpc = -qp_bd_offset_c;
+    let mut out = [0i8; 2];
+    for i in 0..2 {
+        let qpi = WELS_CLIP3(luma_qp + offsets[i], min_qpc, 51);
+        out[i] = if qpi < 30 {
+            qpi as i8
+        } else {
+            g_kuiChromaQpTable[qpi as usize] as i8
+        };
+    }
+    out
+}
+
+/// Stores `luma_qp` (`QPY`) for macroblock `iMbXy` and derives both chroma QPs (`QPC`)
+/// per ITU-T H.264 Clause 8.5.8 (Eq. 8-314 & Table 8-15).
+#[inline(always)]
+pub(crate) fn set_mb_luma_and_chroma_qp(
     pCtx: &SliceCtx<'_>,
     dq: &mut DqLayerState,
     iMbXy: usize,
     luma_qp: i32,
 ) {
     *dq.grid.luma_qp.get_mut(iMbXy) = luma_qp as i8;
-    let offsets = pCtx.pps.iChromaQpIndexOffset;
-    let chroma_qp = dq.grid.chroma_qp.get_mut(iMbXy);
-    for i in 0..2 {
-        let idx = WELS_CLIP3(luma_qp + offsets[i], 0, 51);
-        chroma_qp[i] = g_kuiChromaQpTable[idx as usize] as i8;
-    }
+    *dq.grid.chroma_qp.get_mut(iMbXy) =
+        derive_chroma_qp(luma_qp, pCtx.pps.iChromaQpIndexOffset, pCtx.sps.qp_bd_offset_c());
 }
 
 enum CavlcIntraOutcome {
@@ -6591,5 +6604,20 @@ mod tests {
                 "mb_skip_run={bad_skip:#x} exceeds remaining_mbs=1 and must fail"
             );
         }
+    }
+
+    #[test]
+    fn ipcm_chroma_qp_derivation_and_high10_negative_chroma_qp() {
+        // Clause 8.7.2: I_PCM uses QPY = 0 and derives QPC from QPY = 0 + chroma_qp_index_offset.
+        assert_eq!(derive_chroma_qp(0, [6, -6], 0), [6, 0]);
+        assert_eq!(derive_chroma_qp(0, [12, 12], 0), [12, 12]);
+        // 9-bit: negative QPC allowed down to -QpBdOffsetC = -6.
+        assert_eq!(derive_chroma_qp(0, [6, -12], 6), [6, -6]);
+        // 10-bit: negative QPC allowed down to -QpBdOffsetC = -12.
+        assert_eq!(derive_chroma_qp(0, [6, -6], 12), [6, -6]);
+        assert_eq!(derive_chroma_qp(-12, [-12, 0], 12), [-12, -12]);
+        // Table 8-15 non-linear mapping for qPI >= 30 (30 -> 29, 42 -> 37, 51 -> 39).
+        assert_eq!(derive_chroma_qp(30, [0, 12], 12), [29, 37]);
+        assert_eq!(derive_chroma_qp(51, [12, 0], 12), [39, 39]);
     }
 }

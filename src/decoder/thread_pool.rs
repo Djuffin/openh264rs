@@ -1908,7 +1908,9 @@ impl MtPipeline {
             // Capture dispatch-order frame state before retiring/rotating buffers.
             let captured_new_seq_begin = ctx.bNewSeqBegin;
             if captured_new_seq_begin {
-                if let Some(crop) = sps_of(&ctx.sSpsPpsCtx, last_sps_ref).map(|s| s.sFrameCrop) {
+                if let Some(crop) =
+                    sps_of(&ctx.sSpsPpsCtx, last_sps_ref).map(|s| s.frame_crop_pixels())
+                {
                     ctx.sFrameCrop = crop;
                 }
                 // Clear speculatively so subsequent inter frames decode in parallel;

@@ -166,17 +166,14 @@ pub fn stamp_dst_planes_reader(
             return None;
         }
 
-        let end_x = crop_l.checked_add(crop_r)?.checked_mul(2)?.checked_add(w)?;
-        let end_y = crop_t.checked_add(crop_b)?.checked_mul(2)?.checked_add(h)?;
+        let end_x = crop_l.checked_add(crop_r)?.checked_add(w)?;
+        let end_y = crop_t.checked_add(crop_b)?.checked_add(h)?;
         if end_x > pic_w || end_y > pic_h {
             return None;
         }
 
-        let crop0 = crop_t
-            .checked_mul(2)?
-            .checked_mul(stride0)?
-            .checked_add(crop_l.checked_mul(2)?)?;
-        let crop1 = crop_t.checked_mul(stride1)?.checked_add(crop_l)?;
+        let crop0 = crop_t.checked_mul(stride0)?.checked_add(crop_l)?;
+        let crop1 = (crop_t / 2).checked_mul(stride1)?.checked_add(crop_l / 2)?;
 
         let off0 = pic.origin(0).checked_add(crop0)?;
         let off1 = pic.origin(1).checked_add(crop1)?;
@@ -450,8 +447,8 @@ mod miri_tests {
     fn stamp_dst_planes_reader_crop_and_parse_only() {
         let reader = make_finalized_reader(1, 0, 0x3C);
         let crop = SPosOffset {
-            iLeftOffset: 2,
-            iTopOffset: 1,
+            iLeftOffset: 4,
+            iTopOffset: 2,
             iRightOffset: 0,
             iBottomOffset: 0,
         };

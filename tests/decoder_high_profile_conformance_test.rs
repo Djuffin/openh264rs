@@ -657,17 +657,65 @@ pub(crate) fn test_out_of_scope_interlaced_mbaff_rejected_cleanly() {
 }
 
 #[test]
-pub(crate) fn test_out_of_scope_high10_profile_rejected_cleanly() {
-    // High 10 Profile (`profile_idc == 110`, level 3.0, 4:2:0 10-bit), followed by PPS 0.
-    // Unsupported `profile_idc` is not stored, so PPS 0 reports `dsNoParamSets`.
+pub(crate) fn test_high10_sps_acceptance_and_out_of_scope_rejection() {
+    // Valid High 10 Profile (`profile_idc == 110`, level 3.0, 4:2:0 10-bit) SPS + PPS
+    // are accepted cleanly without bitstream or parameter-set errors.
     const HIGH10_SPS_PPS: &[u8] = &[
-        0, 0, 0, 1, 103, 110, 0, 30, 166, 203, 79, 32, // SPS 0 (High 10)
+        0, 0, 0, 1, 103, 110, 0, 30, 166, 203, 79, 32, // SPS 0 (High 10 10-bit)
         0, 0, 0, 1, 104, 238, 60, 128, // PPS 0
     ];
+    let aus = common::split_access_units(HIGH10_SPS_PPS);
+    let mut dec = openh264rs::api::decoder::Decoder::new();
+    dec.set_trace_level(0);
+    let mut param = openh264rs::api::types::SDecodingParam::default();
+    param.uiTargetDqLayer = u8::MAX;
+    param.eEcActiveIdc = openh264rs::api::types::ERROR_CON_IDC::ERROR_CON_DISABLE;
+    param.sVideoProperty.eVideoBsType = openh264rs::api::types::VIDEO_BITSTREAM_DEFAULT;
+    assert_eq!(dec.initialize(&param), openh264rs::api::types::CM_RESULT_SUCCESS);
+    let mut info = openh264rs::api::types::SBufferInfo::default();
+    for au in &aus {
+        let st = dec.decode_no_delay(Some(au), &mut info);
+        assert_eq!(st, DECODING_STATE::dsErrorFree, "valid High 10 SPS+PPS must succeed");
+    }
+    dec.uninitialize();
+
+    // High 10 with 11-bit (`bit_depth_luma_minus8 == 3`) -> rejected cleanly.
+    // Bits after profile=110, cs=0, level=30: sps_id=0 (1), chroma=1 (010), bd_y=3 (00100), bd_c=3 (00100), stop (1)
+    // = 1010_0010 0001_0010 = 0xA2, 0x12
+    const HIGH10_11BIT_SPS_PPS: &[u8] = &[
+        0, 0, 0, 1, 103, 110, 0, 30, 0xA2, 0x12,
+        0, 0, 0, 1, 104, 238, 60, 128,
+    ];
     assert_rejected_cleanly(
-        HIGH10_SPS_PPS,
-        "synthetic_high10_profile",
-        DECODING_STATE::dsNoParamSets.0,
+        HIGH10_11BIT_SPS_PPS,
+        "synthetic_high10_11bit",
+        DECODING_STATE::dsBitstreamError.0 | DECODING_STATE::dsNoParamSets.0,
+    );
+
+    // High 10 with asymmetric 10-bit luma / 8-bit chroma in 4:2:0 -> rejected cleanly.
+    // Bits: sps_id=0 (1), chroma=1 (010), bd_y=2 (011), bd_c=0 (1), bypass=0 (0), stop (1)
+    // = 1010_0111 0100_0000 = 0xA7, 0x40
+    const HIGH10_ASYM_SPS_PPS: &[u8] = &[
+        0, 0, 0, 1, 103, 110, 0, 30, 0xA7, 0x40,
+        0, 0, 0, 1, 104, 238, 60, 128,
+    ];
+    assert_rejected_cleanly(
+        HIGH10_ASYM_SPS_PPS,
+        "synthetic_high10_asymmetric_bit_depth",
+        DECODING_STATE::dsBitstreamError.0 | DECODING_STATE::dsNoParamSets.0,
+    );
+
+    // High 10 with `qpprime_y_zero_transform_bypass_flag == 1` -> rejected cleanly.
+    // Bits: sps_id=0 (1), chroma=1 (010), bd_y=2 (011), bd_c=2 (011), bypass=1 (1), stop (1)
+    // = 1010_0110 1111_0000 = 0xA6, 0xF0
+    const HIGH10_BYPASS_SPS_PPS: &[u8] = &[
+        0, 0, 0, 1, 103, 110, 0, 30, 0xA6, 0xF0,
+        0, 0, 0, 1, 104, 238, 60, 128,
+    ];
+    assert_rejected_cleanly(
+        HIGH10_BYPASS_SPS_PPS,
+        "synthetic_high10_transform_bypass",
+        DECODING_STATE::dsBitstreamError.0 | DECODING_STATE::dsNoParamSets.0,
     );
 }
 

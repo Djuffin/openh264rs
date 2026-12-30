@@ -87,6 +87,9 @@ pub const SPS_NUM_REF_FRAMES_IN_PIC_ORDER_CNT_CYCLE_MAX: u32 = 255;
 pub const SPS_MAX_NUM_REF_FRAMES_MAX_VAL: u32 = 16;
 
 pub const PPS_PIC_INIT_QP_QS_MIN: i32 = 0;
+/// Minimum `iPicInitQp` allowed by High 10 (10-bit `QpBdOffsetY = 12`, Clause 7.4.2.2)
+/// when a PPS is parsed before its referenced SPS arrives.
+pub const PPS_PIC_INIT_QP_MIN_HIGH10: i32 = -12;
 pub const PPS_PIC_INIT_QP_QS_MAX: i32 = 51;
 pub const PPS_CHROMA_QP_INDEX_OFFSET_MIN: i32 = -12;
 pub const PPS_CHROMA_QP_INDEX_OFFSET_MAX: i32 = 12;
@@ -1838,6 +1841,7 @@ pub fn ParseSps(
         && uiProfileIdc != PRO_SCALABLE_HIGH
         && uiProfileIdc != PRO_EXTENDED
         && uiProfileIdc != PRO_HIGH
+        && uiProfileIdc != PRO_HIGH10
     {
         // **`ERR_NONE` on purpose** (`au_parser.cpp:947` returns `false` here, which is
         // 0): an unsupported `profile_idc` raises no `dsNoParamSets`/`dsBitstreamError`
@@ -1869,15 +1873,21 @@ pub fn ParseSps(
     let iSpsId = uiCode as i32;
 
     // An unrecognized level is `ERR_INFO_UNSUPPORTED_NON_BASELINE`; the row the lookup
-    // finds is not stored.
-    if GetLevelLimits(uiLevelIdc as i32, bConstraintSetFlags[3]).is_none() {
+    // finds is not stored. Per ITU-T H.264 Annex A.3, `constraint_set3_flag == 1` only
+    // selects Level 1b for Baseline/Main/Extended at `level_idc == 11`; for High / High 10
+    // it signals an Intra profile (e.g. High 10 Intra) while Level 1b uses `level_idc == 9`.
+    let is_legacy_level1b_profile =
+        matches!(uiProfileIdc, PRO_BASELINE | PRO_MAIN | PRO_EXTENDED);
+    let is_level_1b =
+        uiLevelIdc == 9 || (is_legacy_level1b_profile && uiLevelIdc == 11 && bConstraintSetFlags[3]);
+    if GetLevelLimits(uiLevelIdc as i32, is_level_1b).is_none() {
         return GENERATE_ERROR_NO(ERR_LEVEL_PARAM_SETS, ERR_INFO_UNSUPPORTED_NON_BASELINE);
     }
 
     pSubsetSps.sSps.uiChromaFormatIdc = 1;
     pSubsetSps.sSps.uiChromaArrayType = 1;
     pSubsetSps.sSps.uiProfileIdc = uiProfileIdc;
-    pSubsetSps.sSps.bLevel1b = uiLevelIdc == 11 && bConstraintSetFlags[3];
+    pSubsetSps.sSps.bLevel1b = is_level_1b;
     pSubsetSps.sSps.uiLevelIdc = uiLevelIdc;
     pSubsetSps.sSps.iSpsId = iSpsId;
 
@@ -1899,26 +1909,45 @@ pub fn ParseSps(
         pSubsetSps.sSps.uiChromaFormatIdc = uiCode as u8;
         pSubsetSps.sSps.uiChromaArrayType = pSubsetSps.sSps.uiChromaFormatIdc;
 
-        if BsGetUe(buf, pBsAux, &mut uiCode) != ERR_NONE as u32 {
-            return ERR_INVALID_PARAMETERS;
-        }
-        if uiCode != 0 {
-            return GENERATE_ERROR_NO(ERR_LEVEL_PARAM_SETS, ERR_INFO_UNSUPPORTED_NON_BASELINE);
-        }
-        pSubsetSps.sSps.uiBitDepthLuma = 8;
+        // ITU-T H.264 Annex A.2.4 / A.2.5: only High 10 permits bit_depth_*_minus8 in 1..=2.
+        let max_bd_minus8 = if uiProfileIdc == PRO_HIGH10 { 2 } else { 0 };
 
         if BsGetUe(buf, pBsAux, &mut uiCode) != ERR_NONE as u32 {
             return ERR_INVALID_PARAMETERS;
         }
-        if uiCode != 0 {
+        if uiCode > max_bd_minus8 {
             return GENERATE_ERROR_NO(ERR_LEVEL_PARAM_SETS, ERR_INFO_UNSUPPORTED_NON_BASELINE);
         }
-        pSubsetSps.sSps.uiBitDepthChroma = 8;
+        let bd_luma_minus8 = uiCode as u8;
+        pSubsetSps.sSps.uiBitDepthLuma = 8 + bd_luma_minus8;
+
+        if BsGetUe(buf, pBsAux, &mut uiCode) != ERR_NONE as u32 {
+            return ERR_INVALID_PARAMETERS;
+        }
+        if uiCode > max_bd_minus8 {
+            return GENERATE_ERROR_NO(ERR_LEVEL_PARAM_SETS, ERR_INFO_UNSUPPORTED_NON_BASELINE);
+        }
+        let bd_chroma_minus8 = uiCode as u8;
+        if pSubsetSps.sSps.is_monochrome() {
+            // Clause 7.4.2.1.1: monochrome streams carry no chroma samples; match luma bit depth
+            // so synthesized neutral chroma planes match the output format bit depth.
+            pSubsetSps.sSps.uiBitDepthChroma = pSubsetSps.sSps.uiBitDepthLuma;
+        } else {
+            // Asymmetric luma/chroma bit depths are out of scope (matching FFmpeg libavcodec).
+            if bd_chroma_minus8 != bd_luma_minus8 {
+                return GENERATE_ERROR_NO(ERR_LEVEL_PARAM_SETS, ERR_INFO_UNSUPPORTED_NON_BASELINE);
+            }
+            pSubsetSps.sSps.uiBitDepthChroma = 8 + bd_chroma_minus8;
+        }
 
         if BsGetOneBit(buf, pBsAux, &mut uiCode) != ERR_NONE as u32 {
             return ERR_INVALID_PARAMETERS;
         }
         pSubsetSps.sSps.bQpPrimeYZeroTransfBypassFlag = uiCode != 0;
+        if pSubsetSps.sSps.bQpPrimeYZeroTransfBypassFlag {
+            // Annex A.2.4 / A.2.5 forbid lossless transform bypass in High and High 10.
+            return GENERATE_ERROR_NO(ERR_LEVEL_PARAM_SETS, ERR_INFO_UNSUPPORTED_NON_BASELINE);
+        }
 
         if BsGetOneBit(buf, pBsAux, &mut uiCode) != ERR_NONE as u32 {
             return ERR_INVALID_PARAMETERS;
@@ -2063,7 +2092,9 @@ pub fn ParseSps(
     pSubsetSps.sSps.bFrameCroppingFlag = uiCode != 0;
 
     if pSubsetSps.sSps.bFrameCroppingFlag {
-        let max_crop_x = pSubsetSps.sSps.iMbWidth * 16 / 2;
+        let crop_unit_x = pSubsetSps.sSps.crop_unit_x();
+        let crop_unit_y = pSubsetSps.sSps.crop_unit_y();
+        let max_crop_x = (pSubsetSps.sSps.iMbWidth * 16) / crop_unit_x;
         if BsGetUe(buf, pBsAux, &mut uiCode) != ERR_NONE as u32 {
             return ERR_INVALID_PARAMETERS;
         }
@@ -2078,7 +2109,7 @@ pub fn ParseSps(
         pSubsetSps.sSps.sFrameCrop.iLeftOffset = crop_left as i32;
         pSubsetSps.sSps.sFrameCrop.iRightOffset = crop_right as i32;
 
-        let max_crop_y = pSubsetSps.sSps.iMbHeight * 16 / 2;
+        let max_crop_y = (pSubsetSps.sSps.iMbHeight * 16) / crop_unit_y;
         if BsGetUe(buf, pBsAux, &mut uiCode) != ERR_NONE as u32 {
             return ERR_INVALID_PARAMETERS;
         }
@@ -2349,11 +2380,27 @@ pub fn ParsePps(
     }
     pPps.uiWeightedBipredIdc = uiCode as u8;
 
+    // ITU-T H.264 Clause 7.4.2.2: pic_init_qp_minus26 in [-(26 + QpBdOffsetY), +25],
+    // so iPicInitQp in [-QpBdOffsetY, 51]. Enforce the exact bound when the referenced
+    // SPS is already available; otherwise allow down to High 10's -12 and re-validate
+    // against the active SPS in `ParseSliceHeaderSyntaxs`.
+    let sps_idx = pPps.iSpsId as usize;
+    let min_pic_init_qp = if pCtx.sSpsPpsCtx.bSpsAvailFlags[sps_idx] {
+        pCtx.sSpsPpsCtx.sSpsBuffer[sps_idx]
+            .as_deref()
+            .map_or(PPS_PIC_INIT_QP_MIN_HIGH10, SSps::min_qp_y)
+    } else if pCtx.sSpsPpsCtx.bSubspsAvailFlags[sps_idx] {
+        pCtx.sSpsPpsCtx.sSubsetSpsBuffer[sps_idx]
+            .as_deref()
+            .map_or(PPS_PIC_INIT_QP_MIN_HIGH10, |sub| sub.sSps.min_qp_y())
+    } else {
+        PPS_PIC_INIT_QP_MIN_HIGH10
+    };
     if BsGetSe(buf, pBsAux, &mut iCode) != ERR_NONE {
         return ERR_INVALID_PARAMETERS;
     }
     pPps.iPicInitQp = PIC_INIT_QP_OFFSET.saturating_add(iCode);
-    if pPps.iPicInitQp < PPS_PIC_INIT_QP_QS_MIN || pPps.iPicInitQp > PPS_PIC_INIT_QP_QS_MAX {
+    if pPps.iPicInitQp < min_pic_init_qp || pPps.iPicInitQp > PPS_PIC_INIT_QP_QS_MAX {
         return GENERATE_ERROR_NO(ERR_LEVEL_PARAM_SETS, ERR_INFO_INVALID_PIC_INIT_QP);
     }
 
@@ -3384,5 +3431,191 @@ mod au_list_tests {
                 GENERATE_ERROR_NO(ERR_LEVEL_PARAM_SETS, ERR_INFO_UNSUPPORTED_NON_BASELINE)
             );
         }
+    }
+
+    #[test]
+    fn parse_high10_sps_and_pps_validation() {
+        let write_se = |bs: &mut TestBitWriter, v: i32| {
+            let code_num = if v <= 0 {
+                (-2 * v) as u32
+            } else {
+                (2 * v - 1) as u32
+            };
+            bs.write_ue(code_num);
+        };
+
+        let build_high_sps = |profile_idc: u8,
+                              cs_flags: u8,
+                              level_idc: u8,
+                              sps_id: u32,
+                              chroma_format_idc: u32,
+                              bd_y_minus8: u32,
+                              bd_c_minus8: u32,
+                              bypass: bool,
+                              crop: Option<(u32, u32, u32, u32)>| {
+            let mut bs = TestBitWriter::new();
+            bs.write_bits(8, profile_idc as u32);
+            bs.write_bits(8, cs_flags as u32);
+            bs.write_bits(8, level_idc as u32);
+            bs.write_ue(sps_id);
+            bs.write_ue(chroma_format_idc);
+            bs.write_ue(bd_y_minus8);
+            bs.write_ue(bd_c_minus8);
+            bs.write_bit(bypass as u32);
+            bs.write_bit(0); // seq_scaling_matrix_present_flag
+            bs.write_ue(0); // log2_max_frame_num_minus4
+            bs.write_ue(2); // pic_order_cnt_type
+            bs.write_ue(1); // max_num_ref_frames
+            bs.write_bit(0); // gaps_in_frame_num_value_allowed_flag
+            bs.write_ue(0); // pic_width_in_mbs_minus1 = 0 (16px)
+            bs.write_ue(0); // pic_height_in_map_units_minus1 = 0 (16px)
+            bs.write_bit(1); // frame_mbs_only_flag
+            bs.write_bit(1); // direct_8x8_inference_flag
+            if let Some((l, r, t, b)) = crop {
+                bs.write_bit(1);
+                bs.write_ue(l);
+                bs.write_ue(r);
+                bs.write_ue(t);
+                bs.write_ue(b);
+            } else {
+                bs.write_bit(0);
+            }
+            bs.write_bit(0); // vui_parameters_present_flag
+            bs
+        };
+
+        let parse_sps = |ctx: &mut SWelsDecoderContext, bs: TestBitWriter| -> i32 {
+            let mut cur = bs.into_cursor(&mut ctx.sRawData);
+            ctx.sCurNalHead.eNalUnitType = EWelsNalUnitType::NAL_UNIT_SPS;
+            let (mut w, mut h) = (0, 0);
+            ParseSps(ctx, 0, &mut cur, &[], &mut w, &mut h)
+        };
+
+        let parse_pps_with_init_qp =
+            |ctx: &mut SWelsDecoderContext, sps_id: u32, init_qp: i32| -> i32 {
+                let mut bs = TestBitWriter::new();
+                bs.write_ue(0); // pps_id
+                bs.write_ue(sps_id);
+                bs.write_bits(2, 0); // entropy, pic_order
+                bs.write_ue(0); // num_slice_groups_minus1
+                bs.write_ue(0); // ref l0
+                bs.write_ue(0); // ref l1
+                bs.write_bits(3, 0); // weighted
+                write_se(&mut bs, init_qp - 26); // pic_init_qp_minus26
+                write_se(&mut bs, 0); // pic_init_qs_minus26
+                write_se(&mut bs, 0); // chroma_qp_index_offset
+                bs.write_bits(3, 0); // deblock, cip, red
+                let mut cur = bs.into_cursor(&mut ctx.sRawData);
+                ParsePps(ctx, 0, &mut cur, &[])
+            };
+
+        let mut ctx = SWelsDecoderContext::new_boxed();
+
+        // 1. Valid High 10 8/9/10-bit 4:2:0 SPS.
+        for (sps_id, bd_minus8) in [(0u32, 0u32), (1, 1), (2, 2)] {
+            let bs = build_high_sps(
+                PRO_HIGH10, 0, 31, sps_id, 1, bd_minus8, bd_minus8, false, None,
+            );
+            assert_eq!(parse_sps(&mut ctx, bs), ERR_NONE);
+            let sps = ctx.sSpsPpsCtx.sSpsBuffer[sps_id as usize]
+                .as_deref()
+                .expect("stored SPS");
+            assert_eq!(sps.uiProfileIdc, PRO_HIGH10);
+            assert_eq!(sps.uiBitDepthLuma, 8 + bd_minus8 as u8);
+            assert_eq!(sps.uiBitDepthChroma, 8 + bd_minus8 as u8);
+            assert!(!sps.bLevel1b);
+        }
+
+        // 2. High 10 Intra (`constraint_set3_flag = 1`, bit 4 of cs_flags = 0x10) at Level 1.1
+        //    must NOT be misclassified as Level 1b, whereas level_idc == 9 IS Level 1b.
+        let bs_intra_11 = build_high_sps(PRO_HIGH10, 0x10, 11, 3, 1, 2, 2, false, None);
+        assert_eq!(parse_sps(&mut ctx, bs_intra_11), ERR_NONE);
+        assert!(
+            !ctx.sSpsPpsCtx.sSpsBuffer[3]
+                .as_deref()
+                .expect("stored SPS 3")
+                .bLevel1b
+        );
+
+        let bs_level_1b = build_high_sps(PRO_HIGH10, 0x00, 9, 4, 1, 2, 2, false, None);
+        assert_eq!(parse_sps(&mut ctx, bs_level_1b), ERR_NONE);
+        assert!(
+            ctx.sSpsPpsCtx.sSpsBuffer[4]
+                .as_deref()
+                .expect("stored SPS 4")
+                .bLevel1b
+        );
+
+        // 3. Monochrome 10-bit High 10 with bd_c_minus8=0 normalizes chroma bit depth to 10
+        //    and accepts odd crop offsets (`CropUnitX = CropUnitY = 1`, up to 16 px).
+        let bs_mono = build_high_sps(PRO_HIGH10, 0, 31, 5, 0, 2, 0, false, Some((1, 9, 3, 10)));
+        assert_eq!(parse_sps(&mut ctx, bs_mono), ERR_NONE);
+        let mono = ctx.sSpsPpsCtx.sSpsBuffer[5]
+            .as_deref()
+            .expect("stored SPS 5");
+        assert!(mono.is_monochrome());
+        assert_eq!(mono.uiBitDepthLuma, 10);
+        assert_eq!(mono.uiBitDepthChroma, 10);
+        assert_eq!(
+            mono.frame_crop_pixels(),
+            SPosOffset {
+                iLeftOffset: 1,
+                iRightOffset: 9,
+                iTopOffset: 3,
+                iBottomOffset: 10,
+            }
+        );
+
+        // 4. Out-of-scope variants rejected cleanly with ERR_INFO_UNSUPPORTED_NON_BASELINE.
+        let expected_unsup =
+            GENERATE_ERROR_NO(ERR_LEVEL_PARAM_SETS, ERR_INFO_UNSUPPORTED_NON_BASELINE);
+        // 11-bit High 10
+        assert_eq!(
+            parse_sps(
+                &mut ctx,
+                build_high_sps(PRO_HIGH10, 0, 31, 6, 1, 3, 3, false, None)
+            ),
+            expected_unsup
+        );
+        // Asymmetric 10-bit luma / 8-bit chroma in 4:2:0
+        assert_eq!(
+            parse_sps(
+                &mut ctx,
+                build_high_sps(PRO_HIGH10, 0, 31, 6, 1, 2, 0, false, None)
+            ),
+            expected_unsup
+        );
+        // Lossless transform bypass enabled
+        assert_eq!(
+            parse_sps(
+                &mut ctx,
+                build_high_sps(PRO_HIGH10, 0, 31, 6, 1, 2, 2, true, None)
+            ),
+            expected_unsup
+        );
+        // High (profile_idc = 100) with >8-bit still rejected
+        assert_eq!(
+            parse_sps(
+                &mut ctx,
+                build_high_sps(PRO_HIGH, 0, 31, 6, 1, 1, 1, false, None)
+            ),
+            expected_unsup
+        );
+
+        // 5. PPS pic_init_qp bounds against known 8/9/10-bit SPS and unknown SPS.
+        let expected_bad_qp =
+            GENERATE_ERROR_NO(ERR_LEVEL_PARAM_SETS, ERR_INFO_INVALID_PIC_INIT_QP);
+        // 8-bit SPS 0: 0 ok, -1 rejected
+        assert_eq!(parse_pps_with_init_qp(&mut ctx, 0, 0), ERR_NONE);
+        assert_eq!(parse_pps_with_init_qp(&mut ctx, 0, -1), expected_bad_qp);
+        // 9-bit SPS 1: -6 ok, -7 rejected
+        assert_eq!(parse_pps_with_init_qp(&mut ctx, 1, -6), ERR_NONE);
+        assert_eq!(parse_pps_with_init_qp(&mut ctx, 1, -7), expected_bad_qp);
+        // 10-bit SPS 2: -12 ok, -13 rejected
+        assert_eq!(parse_pps_with_init_qp(&mut ctx, 2, -12), ERR_NONE);
+        assert_eq!(parse_pps_with_init_qp(&mut ctx, 2, -13), expected_bad_qp);
+        // Unloaded SPS 10: -12 deferred to slice header, -13 rejected immediately
+        assert_eq!(parse_pps_with_init_qp(&mut ctx, 10, -12), ERR_NONE);
+        assert_eq!(parse_pps_with_init_qp(&mut ctx, 10, -13), expected_bad_qp);
     }
 }

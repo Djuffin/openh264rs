@@ -3317,10 +3317,8 @@ pub fn ParseIPCMInfoCabac(
 
     pBsAux.cursor.set_pos(iPcmStart + 384);
 
-    *pCurDqLayer.grid.luma_qp.get_mut(iMbXy) = 0;
-    let pChromaQp = pCurDqLayer.grid.chroma_qp.get_mut(iMbXy);
-    pChromaQp[0] = 0;
-    pChromaQp[1] = 0;
+    // Clause 8.7.2: luma deblocking QPY = 0; chroma deblocking QPC derived from QPY = 0.
+    super::decode_slice::set_mb_luma_and_chroma_qp(pCtx, pCurDqLayer, iMbXy, 0);
     pCurDqLayer.grid.nzc.get_mut(iMbXy).fill(16);
 
     let (buf, cursor) = pBsAux.split(pCtx.sRawData);

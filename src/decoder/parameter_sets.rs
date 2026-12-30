@@ -303,6 +303,91 @@ pub struct TagSps {
 
 pub type SSps = TagSps;
 
+impl TagSps {
+    /// ITU-T H.264 Eq. 7-4: `QpBdOffsetY = 6 * bit_depth_luma_minus8`.
+    #[inline]
+    pub const fn qp_bd_offset_y(&self) -> i32 {
+        6 * (self.uiBitDepthLuma.saturating_sub(8) as i32)
+    }
+
+    /// ITU-T H.264 Eq. 7-6: `QpBdOffsetC = 6 * bit_depth_chroma_minus8`.
+    #[inline]
+    pub const fn qp_bd_offset_c(&self) -> i32 {
+        6 * (self.uiBitDepthChroma.saturating_sub(8) as i32)
+    }
+
+    /// Minimum valid `QPY` / `SliceQPY` / `pic_init_qp` (`-QpBdOffsetY`).
+    #[inline]
+    pub const fn min_qp_y(&self) -> i32 {
+        -self.qp_bd_offset_y()
+    }
+
+    /// True if either luma or chroma sample bit depth exceeds 8 bits.
+    #[inline]
+    pub const fn is_high_bit_depth(&self) -> bool {
+        self.uiBitDepthLuma > 8 || self.uiBitDepthChroma > 8
+    }
+
+    /// True for 4:0:0 monochrome (`ChromaArrayType == 0`).
+    #[inline]
+    pub const fn is_monochrome(&self) -> bool {
+        self.uiChromaArrayType == 0
+    }
+
+    /// ITU-T H.264 Table 6-1 `SubWidthC` (1 for monochrome / 4:4:4, 2 for 4:2:0 / 4:2:2).
+    #[inline]
+    pub const fn sub_width_c(&self) -> u32 {
+        match self.uiChromaArrayType {
+            1 | 2 => 2,
+            _ => 1,
+        }
+    }
+
+    /// ITU-T H.264 Table 6-1 `SubHeightC` (2 for 4:2:0, 1 for monochrome / 4:2:2 / 4:4:4).
+    #[inline]
+    pub const fn sub_height_c(&self) -> u32 {
+        match self.uiChromaArrayType {
+            1 => 2,
+            _ => 1,
+        }
+    }
+
+    /// ITU-T H.264 Clause 7.4.2.1.1 Eq. 7-19/7-21: `CropUnitX`.
+    #[inline]
+    pub const fn crop_unit_x(&self) -> u32 {
+        if self.uiChromaArrayType == 0 {
+            1
+        } else {
+            self.sub_width_c()
+        }
+    }
+
+    /// ITU-T H.264 Clause 7.4.2.1.1 Eq. 7-20/7-22: `CropUnitY`.
+    /// Includes the `2 - frame_mbs_only_flag` factor for progressive and interlaced frames.
+    #[inline]
+    pub const fn crop_unit_y(&self) -> u32 {
+        let field_factor = if self.bFrameMbsOnlyFlag { 1 } else { 2 };
+        if self.uiChromaArrayType == 0 {
+            field_factor
+        } else {
+            self.sub_height_c() * field_factor
+        }
+    }
+
+    /// Converts raw SPS `sFrameCrop` units into luma-pixel offsets (`CropUnitX`/`CropUnitY`).
+    #[inline]
+    pub const fn frame_crop_pixels(&self) -> SPosOffset {
+        let ux = self.crop_unit_x() as i32;
+        let uy = self.crop_unit_y() as i32;
+        SPosOffset {
+            iLeftOffset: self.sFrameCrop.iLeftOffset.saturating_mul(ux),
+            iTopOffset: self.sFrameCrop.iTopOffset.saturating_mul(uy),
+            iRightOffset: self.sFrameCrop.iRightOffset.saturating_mul(ux),
+            iBottomOffset: self.sFrameCrop.iBottomOffset.saturating_mul(uy),
+        }
+    }
+}
+
 impl Default for TagSps {
     fn default() -> Self {
         Self {
@@ -465,5 +550,72 @@ mod tests {
         assert_eq!(g_ksVuiSampleAspectRatio[1].uiHeight, 1);
         assert_eq!(g_ksVuiSampleAspectRatio[2].uiWidth, 12);
         assert_eq!(g_ksVuiSampleAspectRatio[2].uiHeight, 11);
+    }
+
+    #[test]
+    fn test_sps_high10_and_crop_helpers() {
+        let mut sps = SSps::default();
+        sps.uiChromaFormatIdc = 1;
+        sps.uiChromaArrayType = 1;
+        sps.uiBitDepthLuma = 8;
+        sps.uiBitDepthChroma = 8;
+        sps.bFrameMbsOnlyFlag = true;
+        sps.sFrameCrop = SPosOffset {
+            iLeftOffset: 1,
+            iTopOffset: 2,
+            iRightOffset: 3,
+            iBottomOffset: 4,
+        };
+        assert_eq!(sps.qp_bd_offset_y(), 0);
+        assert_eq!(sps.qp_bd_offset_c(), 0);
+        assert_eq!(sps.min_qp_y(), 0);
+        assert!(!sps.is_high_bit_depth());
+        assert!(!sps.is_monochrome());
+        assert_eq!((sps.sub_width_c(), sps.sub_height_c()), (2, 2));
+        assert_eq!((sps.crop_unit_x(), sps.crop_unit_y()), (2, 2));
+        assert_eq!(
+            sps.frame_crop_pixels(),
+            SPosOffset {
+                iLeftOffset: 2,
+                iTopOffset: 4,
+                iRightOffset: 6,
+                iBottomOffset: 8,
+            }
+        );
+
+        // 10-bit monochrome progressive: CropUnitX = 1, CropUnitY = 1.
+        sps.uiChromaFormatIdc = 0;
+        sps.uiChromaArrayType = 0;
+        sps.uiBitDepthLuma = 10;
+        sps.uiBitDepthChroma = 10;
+        assert_eq!(sps.qp_bd_offset_y(), 12);
+        assert_eq!(sps.qp_bd_offset_c(), 12);
+        assert_eq!(sps.min_qp_y(), -12);
+        assert!(sps.is_high_bit_depth());
+        assert!(sps.is_monochrome());
+        assert_eq!((sps.crop_unit_x(), sps.crop_unit_y()), (1, 1));
+        assert_eq!(
+            sps.frame_crop_pixels(),
+            SPosOffset {
+                iLeftOffset: 1,
+                iTopOffset: 2,
+                iRightOffset: 3,
+                iBottomOffset: 4,
+            }
+        );
+
+        // Future interlaced monochrome (frame_mbs_only_flag = 0): CropUnitX = 1, CropUnitY = 2.
+        sps.bFrameMbsOnlyFlag = false;
+        assert_eq!((sps.crop_unit_x(), sps.crop_unit_y()), (1, 2));
+
+        // Future interlaced 4:2:0: CropUnitX = 2, CropUnitY = 4.
+        sps.uiChromaArrayType = 1;
+        assert_eq!((sps.crop_unit_x(), sps.crop_unit_y()), (2, 4));
+
+        // Future progressive 4:4:4: CropUnitX = 1, CropUnitY = 1; interlaced 4:4:4: (1, 2).
+        sps.uiChromaArrayType = 3;
+        assert_eq!((sps.crop_unit_x(), sps.crop_unit_y()), (1, 2));
+        sps.bFrameMbsOnlyFlag = true;
+        assert_eq!((sps.crop_unit_x(), sps.crop_unit_y()), (1, 1));
     }
 }

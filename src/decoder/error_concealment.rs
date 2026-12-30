@@ -501,10 +501,10 @@ fn do_mb_ec_mv_copy(
     let mut iPicHeightBottomLimit = iPicHeight;
 
     if let Some(crop) = ec.frame_crop {
-        iPicWidthLeftLimit = crop.iLeftOffset * 2;
-        iPicWidthRightLimit = iPicWidth - crop.iRightOffset * 2;
-        iPicHeightTopLimit = crop.iTopOffset * 2;
-        iPicHeightBottomLimit = iPicHeight - crop.iTopOffset * 2;
+        iPicWidthLeftLimit = crop.iLeftOffset;
+        iPicWidthRightLimit = iPicWidth - crop.iRightOffset;
+        iPicHeightTopLimit = crop.iTopOffset;
+        iPicHeightBottomLimit = iPicHeight - crop.iBottomOffset;
     }
 
     let iMinLeftOffset = (iPicWidthLeftLimit + 2) * 4;
