@@ -32,12 +32,14 @@ const HEIGHT: u32 = 1080;
 // Test streams
 // ---------------------------------------------------------------------------
 
-/// An ffmpeg recipe for one 1080p stream. The profile is what moves decode
-/// cost around: CAVLC vs CABAC, B-frames, and the 8x8 transform.
+/// An ffmpeg recipe for one 1080p stream. The profile and pixel format are what
+/// move decode cost around: CAVLC vs CABAC, B-frames, the 8x8 transform, and
+/// 8-bit vs 10-bit sample depth.
 struct StreamSpec {
     slug: &'static str,
     label: &'static str,
     profile: &'static str,
+    pix_fmt: &'static str,
     /// Extra encoder arguments, appended after the profile.
     extra: &'static [&'static str],
 }
@@ -47,18 +49,21 @@ const STREAMS: &[StreamSpec] = &[
         slug: "baseline",
         label: "Constrained Baseline (CAVLC, no B-frames)",
         profile: "baseline",
+        pix_fmt: "yuv420p",
         extra: &[],
     },
     StreamSpec {
         slug: "main",
         label: "Main (CABAC, B-frames)",
         profile: "main",
+        pix_fmt: "yuv420p",
         extra: &[],
     },
     StreamSpec {
         slug: "high",
         label: "High (CABAC, B-frames, 8x8 transform)",
         profile: "high",
+        pix_fmt: "yuv420p",
         extra: &[],
     },
     // A one-keyframe-per-picture stream: every macroblock is intra-coded, so the
@@ -69,7 +74,17 @@ const STREAMS: &[StreamSpec] = &[
         slug: "allintra",
         label: "High, all-intra (keyint 1: every macroblock intra-coded)",
         profile: "high",
+        pix_fmt: "yuv420p",
         extra: &["-g", "1"],
+    },
+    // 10-bit Progressive High 10 stream on the `u16` sample path (`videoFormatI010`).
+    // Skipped automatically if the local `ffmpeg` / `libx264` lacks 10-bit encoding.
+    StreamSpec {
+        slug: "high10",
+        label: "High 10 (10-bit, CABAC, B-frames, 8x8 transform)",
+        profile: "high10",
+        pix_fmt: "yuv420p10le",
+        extra: &[],
     },
 ];
 
@@ -148,7 +163,7 @@ fn ensure_stream(
         .args(spec.extra)
         .args([
             "-pix_fmt",
-            "yuv420p",
+            spec.pix_fmt,
             "-b:v",
             "5M",
             "-f",
@@ -159,6 +174,7 @@ fn ensure_stream(
         .ok()?;
 
     if !out.status.success() {
+        let _ = std::fs::remove_file(&path);
         eprintln!(
             "  ffmpeg failed for {}: {}",
             spec.slug,
@@ -207,7 +223,7 @@ struct PassResult {
 }
 
 /// Decodes every NAL unit and then drains the decoder. Hashing is off during timed
-/// passes: walking 3 MB of planes per frame costs more than decoding some of them.
+/// passes: walking 3-6 MB of planes per frame costs more than decoding some of them.
 fn run_pass(dec: &mut Decoder, units: &[&[u8]], verify: bool) -> PassResult {
     let mut hasher = Sha1Hasher::new();
     let mut frames = 0usize;
