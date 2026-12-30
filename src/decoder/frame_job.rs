@@ -605,7 +605,7 @@ pub struct WorkerState {
     pub cabac_dec_engine: SWelsCabacDecEngine,
     pub cabac_ctx: Box<[SWelsCabacCtx; WELS_CONTEXT_COUNT]>,
     pub vlc_table: SVlcTable,
-    pub dequant_coeff_buffer4x4: Box<[[[u32; 16]; 52]; 6]>,
+    pub dequant_coeff_buffer4x4: Box<[[[u32; 16]; 64]; 6]>,
     pub dequant_coeff_buffer8x8: Box<[[[u16; 64]; 6]; 6]>,
     pub use_scaling_list: bool,
     pub dequant_coeff4x4_init: bool,
@@ -632,7 +632,7 @@ impl WorkerState {
             cabac_dec_engine: SWelsCabacDecEngine::default(),
             cabac_ctx: boxed_array(SWelsCabacCtx::default()),
             vlc_table: SVlcTable::default(),
-            dequant_coeff_buffer4x4: boxed_array([[0; 16]; 52]),
+            dequant_coeff_buffer4x4: boxed_array([[0; 16]; 64]),
             dequant_coeff_buffer8x8: boxed_array([[0; 64]; 6]),
             use_scaling_list: false,
             dequant_coeff4x4_init: false,
@@ -1038,7 +1038,7 @@ impl WorkerState {
                     (&sps.iScalingList4x4, &sps.iScalingList8x8)
                 };
                 for i in 0..6 {
-                    for q in 0..52 {
+                    for q in 0..64 {
                         for x in 0..16 {
                             let scale4 = list4x4[i][x] as u32;
                             self.dequant_coeff_buffer4x4[i][q][x] =

@@ -38,6 +38,7 @@
 #![deny(unsafe_code)]
 #![forbid(unsafe_code)]
 
+use super::parse_mb_syn_cavlc::ScaledCoeff;
 use crate::decoder::decoder_context::SliceCtx;
 use crate::decoder::frame_job::SliceRefBindings;
 use crate::decoder::progressive_pic::PicWriter;
@@ -2659,19 +2660,21 @@ fn decode_abs_level_one_or_more(
 }
 
 #[inline(always)]
-fn decode_levels_4x4_default(
+fn decode_levels_4x4_default<T: ScaledCoeff>(
     cabac_win: &[u8],
     eng: &mut SWelsCabacDecEngine,
     one_abs_ctx: &mut [SWelsCabacCtx; 13],
     max_c2: usize,
     nz_scan: &[u8],
     default_dequant: &[u16; 8],
-    coeff: &mut [i16; 16],
+    coeff: &mut [T; 16],
 ) -> Result<(), i32> {
     let mut c1: usize = 1;
     let mut c2: usize = 0;
     for &scan_pos in nz_scan.iter().rev() {
-        let (scan_idx, mag) = match decode_abs_level_one_or_more(
+        let scan_idx = (scan_pos as usize) & 15;
+        let dequant = default_dequant[scan_idx & 7] as i64;
+        let val = match decode_abs_level_one_or_more(
             cabac_win,
             eng,
             one_abs_ctx,
@@ -2679,32 +2682,26 @@ fn decode_levels_4x4_default(
             &mut c1,
             &mut c2,
         )? {
-            None => {
-                let scan_idx = (scan_pos as usize) & 15;
-                (scan_idx, default_dequant[scan_idx & 7] as i32)
-            }
+            None => eng.decode_bypass_sign(cabac_win, dequant as i32)? as i64,
             Some(extra) => {
-                let scan_idx = (scan_pos as usize) & 15;
-                (
-                    scan_idx,
-                    (2 + extra as i32).wrapping_mul(default_dequant[scan_idx & 7] as i32),
-                )
+                let sig_val = eng.decode_bypass_sign(cabac_win, 2 + extra as i32)?;
+                (sig_val as i64).wrapping_mul(dequant)
             }
         };
-        coeff[scan_idx] = eng.decode_bypass_sign(cabac_win, mag)? as i16;
+        coeff[scan_idx] = T::from_i64(val);
     }
     Ok(())
 }
 
 #[inline(always)]
-fn decode_levels_4x4_scaling(
+fn decode_levels_4x4_scaling<T: ScaledCoeff>(
     cabac_win: &[u8],
     eng: &mut SWelsCabacDecEngine,
     one_abs_ctx: &mut [SWelsCabacCtx; 13],
     max_c2: usize,
     nz_scan: &[u8],
     custom_dequant: &[u32; 16],
-    coeff: &mut [i16; 16],
+    coeff: &mut [T; 16],
 ) -> Result<(), i32> {
     let mut c1: usize = 1;
     let mut c2: usize = 0;
@@ -2723,17 +2720,17 @@ fn decode_levels_4x4_scaling(
         };
         let sig_val = eng.decode_bypass_sign(cabac_win, mag)?;
         let mul = custom_dequant[scan_idx] as i64;
-        coeff[scan_idx] = (((sig_val as i64 * mul) + 8) >> 4) as i16;
+        coeff[scan_idx] = T::from_i64(((sig_val as i64 * mul) + 8) >> 4);
     }
     Ok(())
 }
 
 #[inline(always)]
-fn parse_residual_4x4_group_inner<const SCALING: bool>(
+fn parse_residual_4x4_group_inner<const SCALING: bool, T: ScaledCoeff>(
     pCtx: &mut SliceCtx<'_>,
     pNonZeroCountCache: &mut [u8; 48],
     nzc_mb: &mut [i8; 24],
-    sTCoeff: &mut [i16],
+    sTCoeff: &mut [T],
     pScanTable: &[u8],
     i1: usize,
     zero_coeff: bool,
@@ -2779,7 +2776,7 @@ fn parse_residual_4x4_group_inner<const SCALING: bool>(
             }
             let group_coeff = &mut sTCoeff[g * 64..(g + 1) * 64];
             if zero_coeff {
-                group_coeff.fill(0);
+                group_coeff.fill(T::ZERO);
             }
             for sub in 0..4usize {
                 let blk_idx = group_blk + sub;
@@ -2809,7 +2806,7 @@ fn parse_residual_4x4_group_inner<const SCALING: bool>(
                 let count =
                     decode_sig_map_4x4(cabac_win, eng, scan, map_ctx, last_ctx, i1, &mut nz_scan)?;
 
-                let coeff: &mut [i16; 16] =
+                let coeff: &mut [T; 16] =
                     group_coeff[sub * 16..].first_chunk_mut::<16>().unwrap();
                 if let Some(custom_dq) = custom_dequant {
                     decode_levels_4x4_scaling(
@@ -2845,11 +2842,11 @@ fn parse_residual_4x4_group_inner<const SCALING: bool>(
 
 #[cold]
 #[inline(never)]
-fn parse_residual_4x4_group_scaling(
+fn parse_residual_4x4_group_scaling<T: ScaledCoeff>(
     pCtx: &mut SliceCtx<'_>,
     pNonZeroCountCache: &mut [u8; 48],
     nzc_mb: &mut [i8; 24],
-    sTCoeff: &mut [i16],
+    sTCoeff: &mut [T],
     pScanTable: &[u8],
     i1: usize,
     zero_coeff: bool,
@@ -2863,7 +2860,7 @@ fn parse_residual_4x4_group_scaling(
     top_is_pcm: bool,
     left_is_pcm: bool,
 ) -> i32 {
-    parse_residual_4x4_group_inner::<true>(
+    parse_residual_4x4_group_inner::<true, T>(
         pCtx,
         pNonZeroCountCache,
         nzc_mb,
@@ -2887,11 +2884,11 @@ fn parse_residual_4x4_group_scaling(
 /// keeping `SWelsCabacDecEngine` in registers and splitting all four disjoint context ranges
 /// (`cbf`, `map`, `last`, `one+abs`) once outside the block loop.
 #[inline(never)]
-pub fn ParseResidual4x4GroupCabac(
+pub fn ParseResidual4x4GroupCabac<T: ScaledCoeff>(
     pCtx: &mut SliceCtx<'_>,
     pNonZeroCountCache: &mut [u8; 48],
     nzc_mb: &mut [i8; 24],
-    sTCoeff: &mut [i16],
+    sTCoeff: &mut [T],
     pScanTable: &[u8],
     i1: usize,
     zero_coeff: bool,
@@ -2933,7 +2930,7 @@ pub fn ParseResidual4x4GroupCabac(
         );
     }
 
-    parse_residual_4x4_group_inner::<false>(
+    parse_residual_4x4_group_inner::<false, T>(
         pCtx,
         pNonZeroCountCache,
         nzc_mb,
@@ -2955,14 +2952,14 @@ pub fn ParseResidual4x4GroupCabac(
 
 #[cold]
 #[inline(never)]
-fn parse_residual_4x4_scaling(
+fn parse_residual_4x4_scaling<T: ScaledCoeff>(
     cabac_win: &[u8],
     pDecEngine: &mut SWelsCabacDecEngine,
     ctx_slice: &mut [SWelsCabacCtx; 13],
     max_c2: usize,
     nz_scan: &[u8],
     custom_dequant: &[u32; 16],
-    coeff: &mut [i16; 16],
+    coeff: &mut [T; 16],
 ) -> i32 {
     match with_cabac_engine(pDecEngine, |eng| {
         decode_levels_4x4_scaling(
@@ -2982,7 +2979,7 @@ fn parse_residual_4x4_scaling(
 
 #[cold]
 #[inline(never)]
-fn parse_residual_4x4_dc(
+fn parse_residual_4x4_dc<T: ScaledCoeff>(
     pCtx: &mut SliceCtx<'_>,
     pOneCtx: usize,
     max_c2: usize,
@@ -2991,7 +2988,7 @@ fn parse_residual_4x4_dc(
     iMbResProperty: i32,
     uiQp: u8,
     pScanTable: &[u8],
-    sTCoeff: &mut [i16],
+    sTCoeff: &mut [T],
 ) -> i32 {
     let cabac_win = pCtx.rbsp;
     let ctx_slice: &mut [SWelsCabacCtx; 13] =
@@ -3028,7 +3025,7 @@ fn parse_residual_4x4_dc(
         };
         for j in 0..4 {
             let scan_idx = pScanTable[j] as usize;
-            sTCoeff[scan_idx] = (h[scan_idx >> 4].wrapping_mul(dequant_mul0) >> shift) as i16;
+            sTCoeff[scan_idx] = T::from_i64(h[scan_idx >> 4].wrapping_mul(dequant_mul0) >> shift);
         }
     }
     ERR_NONE
@@ -3049,10 +3046,10 @@ const _: () = {
 /// (`map`/`last`/`one`/`abs`), and the dequantization matrix in registers across all
 /// coded 8×8 blocks and writing non-zero counts directly into `nzc_mb`.
 #[inline(never)]
-pub fn ParseResidual8x8GroupCabac(
+pub fn ParseResidual8x8GroupCabac<T: ScaledCoeff>(
     pCtx: &mut SliceCtx<'_>,
     nzc_mb: &mut [i8; 24],
-    sTCoeff: &mut [i16; 256],
+    sTCoeff: &mut [T; 256],
     pScanTable: &[u8],
     cbp_luma: u8,
     is_intra: bool,
@@ -3075,7 +3072,7 @@ pub fn ParseResidual8x8GroupCabac(
     const QUAD_BASE: [usize; 4] = [0, 2, 8, 10];
     let high_qp = uiQp >= 36;
     let lshift = qp_shift.saturating_sub(6) as u32;
-    let round = if high_qp { 0 } else { 1i32 << (5 - qp_shift) };
+    let round = if high_qp { 0i64 } else { 1i64 << (5 - qp_shift) };
     let rshift = if high_qp { 0 } else { 6 - qp_shift };
 
     match with_cabac_engine(pCtx.sCabacDecEngine, |eng| {
@@ -3083,8 +3080,8 @@ pub fn ParseResidual8x8GroupCabac(
         while mask != 0 {
             let g = mask.trailing_zeros() as usize;
             mask &= mask - 1;
-            let coeff: &mut [i16; 64] = sTCoeff[g * 64..].first_chunk_mut::<64>().unwrap();
-            coeff.fill(0);
+            let coeff: &mut [T; 64] = sTCoeff[g * 64..].first_chunk_mut::<64>().unwrap();
+            coeff.fill(T::ZERO);
 
             let mut nz_scan = [0u8; 64];
             let mut count = 0usize;
@@ -3115,8 +3112,8 @@ pub fn ParseResidual8x8GroupCabac(
             if high_qp {
                 for &scan_pos in nz_scan[..count].iter().rev() {
                     let idx = (scan_pos as usize) & 63;
-                    let dequant_val = pDeQuantMul[idx] as i32;
-                    let mag = match decode_abs_level_one_or_more(
+                    let dequant_val = pDeQuantMul[idx] as i64;
+                    let val = match decode_abs_level_one_or_more(
                         cabac_win,
                         eng,
                         one_abs_ctx,
@@ -3124,17 +3121,21 @@ pub fn ParseResidual8x8GroupCabac(
                         &mut c1,
                         &mut c2,
                     )? {
-                        None => dequant_val << lshift,
-                        Some(extra) => (2 + extra as i32)
-                            .wrapping_mul(dequant_val)
-                            .wrapping_shl(lshift),
+                        None => {
+                            let sig = eng.decode_bypass_sign(cabac_win, dequant_val as i32)?;
+                            (sig as i64).wrapping_shl(lshift)
+                        }
+                        Some(extra) => {
+                            let sig = eng.decode_bypass_sign(cabac_win, 2 + extra as i32)?;
+                            (sig as i64).wrapping_mul(dequant_val).wrapping_shl(lshift)
+                        }
                     };
-                    coeff[idx] = eng.decode_bypass_sign(cabac_win, mag)? as i16;
+                    coeff[idx] = T::from_i64(val);
                 }
             } else {
                 for &scan_pos in nz_scan[..count].iter().rev() {
                     let idx = (scan_pos as usize) & 63;
-                    let dequant_val = pDeQuantMul[idx] as i32;
+                    let dequant_val = pDeQuantMul[idx] as i64;
                     let scaled = match decode_abs_level_one_or_more(
                         cabac_win,
                         eng,
@@ -3143,13 +3144,13 @@ pub fn ParseResidual8x8GroupCabac(
                         &mut c1,
                         &mut c2,
                     )? {
-                        None => eng.decode_bypass_sign(cabac_win, dequant_val)?,
+                        None => eng.decode_bypass_sign(cabac_win, dequant_val as i32)? as i64,
                         Some(extra) => {
                             let sig_val = eng.decode_bypass_sign(cabac_win, 2 + extra as i32)?;
-                            sig_val.wrapping_mul(dequant_val)
+                            (sig_val as i64).wrapping_mul(dequant_val)
                         }
                     };
-                    coeff[idx] = (scaled.wrapping_add(round) >> rshift) as i16;
+                    coeff[idx] = T::from_i64(scaled.wrapping_add(round) >> rshift);
                 }
             }
 
@@ -3168,14 +3169,14 @@ pub fn ParseResidual8x8GroupCabac(
 }
 
 #[inline]
-pub fn ParseResidualBlockCabac(
+pub fn ParseResidualBlockCabac<T: ScaledCoeff>(
     pNeighAvail: &SWelsNeighAvail,
     pNonZeroCountCache: &mut [u8; 48],
     iIndex: i32,
     _iMaxNumCoeff: i32,
     pScanTable: &[u8],
     iResProperty: i32,
-    sTCoeff: &mut [i16],
+    sTCoeff: &mut [T],
     uiQp: u8,
     pCtx: &mut SliceCtx<'_>,
     iCurrBlkXy: i32,
@@ -3231,7 +3232,7 @@ pub fn ParseResidualBlockCabac(
             return Ok(Some(count));
         }
 
-        let coeff: &mut [i16; 16] = sTCoeff.first_chunk_mut::<16>().unwrap();
+        let coeff: &mut [T; 16] = sTCoeff.first_chunk_mut::<16>().unwrap();
         let ctx_slice: &mut [SWelsCabacCtx; 13] =
             pCtx.pCabacCtx[pOneCtx..].first_chunk_mut::<13>().unwrap();
 
@@ -3332,4 +3333,492 @@ pub fn ParseIPCMInfoCabac(
     }
 
     ERR_NONE
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::common::cabac_tables::{g_kuiCabacRangeLps, g_kuiStateTransTable};
+    use crate::decoder::bit_stream::{BsReader, DecInitBits, RawDataBuffer};
+    use crate::decoder::cabac_decoder::{InitCabacDecEngineFromBS, WelsCabacContextInit};
+    use crate::decoder::decode_slice::{
+        IntraPredConstraint, LUMA_DC_AC_INTRA, g_kuiChromaDcScan, g_kuiLumaDcZigzagScan,
+        g_kuiZigzagScan, g_kuiZigzagScan8x8,
+    };
+    use crate::decoder::decoder_context::{
+        PGetIntraPred8x8Func, PGetIntraPredFunc, SWelsCabacDecEngine, WELS_CONTEXT_COUNT,
+    };
+    use crate::decoder::frame_job::WorkerState;
+    use crate::decoder::parameter_sets::{SPps, SSps};
+    use crate::decoder::slice::EWelsSliceType;
+    use crate::safe::mb_grid::MbDims;
+
+    /// Minimal ITU-T H.264 Clause 9.3.4 CABAC arithmetic encoder for unit tests
+    /// (supports all 460 contexts, including 8x8 residual contexts 402..439).
+    struct TestCabacEnc {
+        range: u32,
+        low: u32,
+        bits_outstanding: u32,
+        first_bit: bool,
+        bits: Vec<u8>,
+    }
+
+    impl TestCabacEnc {
+        fn new() -> Self {
+            Self {
+                range: 510,
+                low: 0,
+                bits_outstanding: 0,
+                first_bit: true,
+                bits: Vec::new(),
+            }
+        }
+
+        fn put_bit(&mut self, bit: u8) {
+            if self.first_bit {
+                self.first_bit = false;
+            } else {
+                self.bits.push(bit);
+            }
+            while self.bits_outstanding > 0 {
+                self.bits.push(1 - bit);
+                self.bits_outstanding -= 1;
+            }
+        }
+
+        fn renorm(&mut self) {
+            while self.range < 256 {
+                if self.low < 256 {
+                    self.put_bit(0);
+                } else if self.low >= 512 {
+                    self.put_bit(1);
+                    self.low -= 512;
+                } else {
+                    self.bits_outstanding += 1;
+                    self.low -= 256;
+                }
+                self.low <<= 1;
+                self.range <<= 1;
+            }
+        }
+
+        fn encode_bin(&mut self, ctx: &mut SWelsCabacCtx, bin: u8) {
+            let state = (ctx.0 >> 1) as usize;
+            let mps = ctx.0 & 1;
+            let q = ((self.range >> 6) & 3) as usize;
+            let r_lps = g_kuiCabacRangeLps[state][q] as u32;
+            self.range -= r_lps;
+            if bin != mps {
+                self.low += self.range;
+                self.range = r_lps;
+                let next_mps = if state == 0 { mps ^ 1 } else { mps };
+                ctx.0 = (g_kuiStateTransTable[state][0] << 1) | next_mps;
+            } else {
+                ctx.0 = (g_kuiStateTransTable[state][1] << 1) | mps;
+            }
+            self.renorm();
+        }
+
+        fn encode_bypass(&mut self, bin: u8) {
+            self.low <<= 1;
+            if bin != 0 {
+                self.low += self.range;
+            }
+            if self.low >= 1024 {
+                self.put_bit(1);
+                self.low -= 1024;
+            } else if self.low < 512 {
+                self.put_bit(0);
+            } else {
+                self.bits_outstanding += 1;
+                self.low -= 512;
+            }
+        }
+
+        fn encode_single_level(
+            &mut self,
+            one_ctx: &mut SWelsCabacCtx,
+            abs_ctx: &mut SWelsCabacCtx,
+            level: i32,
+        ) {
+            let mag = level.unsigned_abs();
+            assert!(mag >= 1);
+            if mag == 1 {
+                self.encode_bin(one_ctx, 0);
+            } else {
+                self.encode_bin(one_ctx, 1);
+                let extra = mag - 2;
+                if extra < 13 {
+                    for _ in 0..extra {
+                        self.encode_bin(abs_ctx, 1);
+                    }
+                    self.encode_bin(abs_ctx, 0);
+                } else {
+                    for _ in 0..13 {
+                        self.encode_bin(abs_ctx, 1);
+                    }
+                    let val = extra - 13;
+                    let k = 31 - (val + 1).leading_zeros();
+                    for _ in 0..k {
+                        self.encode_bypass(1);
+                    }
+                    self.encode_bypass(0);
+                    let rem = val - ((1u32 << k) - 1);
+                    for shift in (0..k).rev() {
+                        self.encode_bypass(((rem >> shift) & 1) as u8);
+                    }
+                }
+            }
+            self.encode_bypass(u8::from(level < 0));
+        }
+
+        fn finish(mut self) -> Vec<u8> {
+            // Clause 9.3.4.5 encode_terminate(1) + flush
+            self.range -= 2;
+            self.low += self.range;
+            self.range = 2;
+            self.renorm();
+            self.put_bit(((self.low >> 9) & 1) as u8);
+            self.bits.push(((self.low >> 8) & 1) as u8);
+            self.bits.push(1);
+            while !self.bits.len().is_multiple_of(8) {
+                self.bits.push(0);
+            }
+            let mut bytes = Vec::with_capacity(self.bits.len() / 8 + 8);
+            for chunk in self.bits.chunks_exact(8) {
+                let mut byte = 0u8;
+                for &b in chunk {
+                    byte = (byte << 1) | b;
+                }
+                bytes.push(byte);
+            }
+            bytes
+        }
+    }
+
+    fn run_cabac_test<R>(
+        payload: &[u8],
+        use_scaling: bool,
+        init_worker: impl FnOnce(&mut WorkerState),
+        f: impl FnOnce(&mut SliceCtx<'_>) -> R,
+    ) -> R {
+        let mut storage = payload.to_vec();
+        storage.resize(payload.len().max(8) + 8, 0);
+        let raw = RawDataBuffer::from_vec(storage);
+        let mut bs = BsReader::default();
+        assert_eq!(
+            DecInitBits(&mut bs, &raw, 0, (payload.len() * 8) as i32),
+            ERR_NONE
+        );
+        let mut engine = SWelsCabacDecEngine::default();
+        assert_eq!(InitCabacDecEngineFromBS(&mut engine, &mut bs, &raw), ERR_NONE);
+        let rbsp = raw.rbsp_window(&bs);
+
+        let mut cabac_ctx = [SWelsCabacCtx::default(); WELS_CONTEXT_COUNT];
+        WelsCabacContextInit(&mut cabac_ctx, EWelsSliceType::I_SLICE as u8, 0, 26);
+
+        let mut worker = WorkerState::new_empty_boxed();
+        init_worker(&mut worker);
+
+        let mut mb_ref_concealed = false;
+        let mut err_code = 0i32;
+        let mut total_mb_rec = 0i32;
+        let sps = SSps::default();
+        let pps = SPps::default();
+        let p_i16: [PGetIntraPredFunc; 7] = [None; 7];
+        let p_i4: [PGetIntraPredFunc; 14] = [None; 14];
+        let p_chroma: [PGetIntraPredFunc; 7] = [None; 7];
+        let p_i8: [PGetIntraPred8x8Func; 14] = [None; 14];
+
+        let mut ctx = SliceCtx {
+            sRawData: &raw,
+            rbsp,
+            sCabacDecEngine: &mut engine,
+            pCabacCtx: &mut cabac_ctx,
+            bMbRefConcealed: &mut mb_ref_concealed,
+            iErrorCode: &mut err_code,
+            iTotalNumMbRec: &mut total_mb_rec,
+            sps: &sps,
+            pps: &pps,
+            pVlcTable: &worker.vlc_table,
+            pDequant_coeff_buffer4x4: &worker.dequant_coeff_buffer4x4,
+            pDequant_coeff_buffer8x8: &worker.dequant_coeff_buffer8x8,
+            pGetI16x16LumaPredFunc: &p_i16,
+            pGetI4x4LumaPredFunc: &p_i4,
+            pGetIChromaPredFunc: &p_chroma,
+            pGetI8x8LumaPredFunc: &p_i8,
+            pIdctResAddPredFunc: None,
+            pIdctFourResAddPredFunc: None,
+            pIdctResAddPredFunc8x8: None,
+            eSliceType: EWelsSliceType::I_SLICE,
+            eIntraPredConstraint: IntraPredConstraint::Constrain0,
+            bAvcBasedFlag: true,
+            bUseScalingList: use_scaling,
+            bDequantCoeff4x4Init: use_scaling,
+            bRPLRError: false,
+            bParseOnly: false,
+            bEcActive: false,
+            iCurSeqIntervalMaxPicWidth: 0,
+            coloc_cache: crate::decoder::progressive_pic::ColocMetaCache::empty(),
+        };
+        f(&mut ctx)
+    }
+
+    #[test]
+    fn cabac_i32_8x8_dequant_low_qp_overflow_guard_and_high_qp_63() {
+        // 1. QP'Y = 0 (low_qp) with custom scaling weight 255 * 58 = 14_790 and level = +200_000:
+        //    200_000 * 14_790 = 2_958_000_000 (> i32::MAX), so i64 arithmetic is essential
+        //    before rounding and >> 6 -> (2_958_000_000 + 32) >> 6 == 46_218_750.
+        {
+            let mut enc_ctx = [SWelsCabacCtx::default(); WELS_CONTEXT_COUNT];
+            WelsCabacContextInit(&mut enc_ctx, EWelsSliceType::I_SLICE as u8, 0, 26);
+            let mut enc = TestCabacEnc::new();
+            let base = NEW_CTX_OFFSET_MAP_8x8 as usize;
+            // Sig map: coeff at scan pos 0 is significant and last.
+            enc.encode_bin(&mut enc_ctx[base + g_kuiIdx2CtxSignificantCoeffFlag8x8[0] as usize], 1);
+            enc.encode_bin(
+                &mut enc_ctx[base + 15 + g_kuiIdx2CtxLastSignificantCoeffFlag8x8[0] as usize],
+                1,
+            );
+            // Single level +200_000 using c1=1 (offset 24+1) and c2=0 (offset 24+5).
+            let (left, right) = enc_ctx.split_at_mut(base + 29);
+            enc.encode_single_level(&mut left[base + 25], &mut right[0], 200_000);
+            let payload = enc.finish();
+
+            let mut nzc_mb = [0i8; 24];
+            let mut coeffs = [0i32; 256];
+            let ret = run_cabac_test(
+                &payload,
+                true,
+                |w| {
+                    w.dequant_coeff_buffer8x8[0][0][0] = 255 * 58;
+                },
+                |ctx| {
+                    ParseResidual8x8GroupCabac(
+                        ctx,
+                        &mut nzc_mb,
+                        &mut coeffs,
+                        &g_kuiZigzagScan8x8,
+                        0x01,
+                        true,
+                        0,
+                    )
+                },
+            );
+            assert_eq!(ret, ERR_NONE);
+            assert_eq!(nzc_mb[0], 1);
+            assert_eq!(coeffs[0], ((200_000i64 * (255 * 58) + 32) >> 6) as i32);
+        }
+
+        // 2. QP'Y = 63 (high_qp, lshift = 4, qp_mod6 = 3) with default table and level = -10:
+        //    -(10 * g_kuiDequantCoeff8x8[3][0]) << 4 = -(10 * 368) << 4 = -58_880 (< i16::MIN).
+        {
+            let mut enc_ctx = [SWelsCabacCtx::default(); WELS_CONTEXT_COUNT];
+            WelsCabacContextInit(&mut enc_ctx, EWelsSliceType::I_SLICE as u8, 0, 26);
+            let mut enc = TestCabacEnc::new();
+            let base = NEW_CTX_OFFSET_MAP_8x8 as usize;
+            enc.encode_bin(&mut enc_ctx[base + g_kuiIdx2CtxSignificantCoeffFlag8x8[0] as usize], 1);
+            enc.encode_bin(
+                &mut enc_ctx[base + 15 + g_kuiIdx2CtxLastSignificantCoeffFlag8x8[0] as usize],
+                1,
+            );
+            let (left, right) = enc_ctx.split_at_mut(base + 29);
+            enc.encode_single_level(&mut left[base + 25], &mut right[0], -10);
+            let payload = enc.finish();
+
+            let mut nzc_mb = [0i8; 24];
+            let mut coeffs = [0i32; 256];
+            let ret = run_cabac_test(
+                &payload,
+                false,
+                |_| {},
+                |ctx| {
+                    ParseResidual8x8GroupCabac(
+                        ctx,
+                        &mut nzc_mb,
+                        &mut coeffs,
+                        &g_kuiZigzagScan8x8,
+                        0x01,
+                        true,
+                        63,
+                    )
+                },
+            );
+            assert_eq!(ret, ERR_NONE);
+            assert_eq!(coeffs[0], -(10 * g_kuiDequantCoeff8x8[3][0] as i32) << 4);
+            assert!(coeffs[0] < i16::MIN as i32);
+        }
+    }
+
+    #[test]
+    fn cabac_i32_4x4_group_and_dc_exceed_i16_at_high10_qp_prime_63() {
+        // 1. ParseResidual4x4GroupCabac::<i32> at QP'Y = 63, default table, single block 0,
+        //    level = +5 -> 5 * g_kuiDequantCoeff[63][0] = 5 * 14336 = 71_680 (> i16::MAX).
+        {
+            let mut enc_ctx = [SWelsCabacCtx::default(); WELS_CONTEXT_COUNT];
+            WelsCabacContextInit(&mut enc_ctx, EWelsSliceType::I_SLICE as u8, 0, 26);
+            let mut enc = TestCabacEnc::new();
+            let mut mb_res_prop = 0i32;
+            let mut res_prop_i32 = LUMA_DC_AC_INTRA;
+            GetMbResProperty(&mut mb_res_prop, &mut res_prop_i32, false);
+            let res_prop = res_prop_i32 as usize;
+            let cbf_base = (NEW_CTX_OFFSET_CBF + g_kBlockCat2CtxOffsetCBF[res_prop] as i32) as usize;
+            let map_base = (NEW_CTX_OFFSET_MAP + g_kBlockCat2CtxOffsetMap[res_prop] as i32) as usize;
+            let last_base =
+                (NEW_CTX_OFFSET_LAST + g_kBlockCat2CtxOffsetLast[res_prop] as i32) as usize;
+            let one_base = (NEW_CTX_OFFSET_ONE + g_kBlockCat2CtxOffsetOne[res_prop] as i32) as usize;
+
+            // Block 0: top/left nzc == 0 -> nA=0, nB=0 -> cbf_ctx[0] = 1
+            enc.encode_bin(&mut enc_ctx[cbf_base], 1);
+            enc.encode_bin(&mut enc_ctx[map_base], 1);
+            enc.encode_bin(&mut enc_ctx[last_base], 1);
+            let (left, right) = enc_ctx.split_at_mut(one_base + 5);
+            enc.encode_single_level(&mut left[one_base + 1], &mut right[0], 5);
+            // Remaining 3 sub-blocks in the 8x8 group: cbf = 0.
+            // sub=1: left=sub0(nz=1)->nA=1, top=0->nB=0 => ctx 1
+            enc.encode_bin(&mut enc_ctx[cbf_base + 1], 0);
+            // sub=2: left=0->nA=0, top=sub0(nz=1)->nB=1 => ctx 2
+            enc.encode_bin(&mut enc_ctx[cbf_base + 2], 0);
+            // sub=3: left=sub2(0)->nA=0, top=sub1(0)->nB=0 => ctx 0
+            enc.encode_bin(&mut enc_ctx[cbf_base], 0);
+            let payload = enc.finish();
+
+            let mut nzc_cache = [0u8; 48];
+            let mut nzc_mb = [0i8; 24];
+            let mut coeffs = [0i32; 64];
+            let ret = run_cabac_test(
+                &payload,
+                false,
+                |_| {},
+                |ctx| {
+                    ParseResidual4x4GroupCabac(
+                        ctx,
+                        &mut nzc_cache,
+                        &mut nzc_mb,
+                        &mut coeffs,
+                        &g_kuiZigzagScan,
+                        15,
+                        true,
+                        0,
+                        1,
+                        0x01,
+                        LUMA_DC_AC_INTRA,
+                        63,
+                        1,
+                        false,
+                        false,
+                    )
+                },
+            );
+            assert_eq!(ret, ERR_NONE);
+            assert_eq!(coeffs[0], 5 * g_kuiDequantCoeff[63][0] as i32);
+            assert_eq!(coeffs[0], 71_680);
+        }
+
+        // 2. ParseResidualBlockCabac::<i32> on I16_LUMA_DC at QP'Y = 63, level = +6:
+        //    WelsLumaDcDequantIdct at QP' = 63 (qp_div6=10, lshift=8, dequant=14):
+        //    (6 * 14) << 8 = 21_504; at level = +10 -> (10 * 14) << 8 = 35_840 (> i16::MAX).
+        {
+            let mut enc_ctx = [SWelsCabacCtx::default(); WELS_CONTEXT_COUNT];
+            WelsCabacContextInit(&mut enc_ctx, EWelsSliceType::I_SLICE as u8, 0, 26);
+            let mut enc = TestCabacEnc::new();
+            let res_prop = I16_LUMA_DC as usize;
+            let cbf_base = (NEW_CTX_OFFSET_CBF + g_kBlockCat2CtxOffsetCBF[res_prop] as i32) as usize;
+            let map_base = (NEW_CTX_OFFSET_MAP + g_kBlockCat2CtxOffsetMap[res_prop] as i32) as usize;
+            let last_base =
+                (NEW_CTX_OFFSET_LAST + g_kBlockCat2CtxOffsetLast[res_prop] as i32) as usize;
+            let one_base = (NEW_CTX_OFFSET_ONE + g_kBlockCat2CtxOffsetOne[res_prop] as i32) as usize;
+
+            // NeighAvail both unavailable, intra MB -> default nA=1, nB=1 -> ctx 3.
+            enc.encode_bin(&mut enc_ctx[cbf_base + 3], 1);
+            enc.encode_bin(&mut enc_ctx[map_base], 1);
+            enc.encode_bin(&mut enc_ctx[last_base], 1);
+            let (left, right) = enc_ctx.split_at_mut(one_base + 5);
+            enc.encode_single_level(&mut left[one_base + 1], &mut right[0], 10);
+            let payload = enc.finish();
+
+            let neigh = SWelsNeighAvail::default();
+            let mut nzc_cache = [0u8; 48];
+            let mut coeffs = [0i32; 256];
+            let mut cbf_dc = MbArray::new(MbDims::new(1, 1), 0u16);
+            let mb_type = [MB_TYPE_INTRA4x4];
+            let ret = run_cabac_test(
+                &payload,
+                false,
+                |_| {},
+                |ctx| {
+                    ParseResidualBlockCabac(
+                        &neigh,
+                        &mut nzc_cache,
+                        0,
+                        16,
+                        &g_kuiLumaDcZigzagScan,
+                        I16_LUMA_DC,
+                        &mut coeffs,
+                        63,
+                        ctx,
+                        0,
+                        1,
+                        &mut cbf_dc,
+                        &mb_type,
+                    )
+                },
+            );
+            assert_eq!(ret, ERR_NONE);
+            assert_eq!(coeffs[0], 35_840);
+            assert!(coeffs[0] > i16::MAX as i32);
+        }
+
+        // 3. ParseResidualBlockCabac::<i32> on CHROMA_DC_U at QP'C = 51, level = +20:
+        //    (20 * g_kuiDequantCoeff[51][0]) >> 1 = (20 * 3584) >> 1 = 35_840 (> i16::MAX).
+        {
+            let mut enc_ctx = [SWelsCabacCtx::default(); WELS_CONTEXT_COUNT];
+            WelsCabacContextInit(&mut enc_ctx, EWelsSliceType::I_SLICE as u8, 0, 26);
+            let mut enc = TestCabacEnc::new();
+            let res_prop = CHROMA_DC_U as usize;
+            let cbf_base = (NEW_CTX_OFFSET_CBF + g_kBlockCat2CtxOffsetCBF[res_prop] as i32) as usize;
+            let map_base = (NEW_CTX_OFFSET_MAP + g_kBlockCat2CtxOffsetMap[res_prop] as i32) as usize;
+            let last_base =
+                (NEW_CTX_OFFSET_LAST + g_kBlockCat2CtxOffsetLast[res_prop] as i32) as usize;
+            let one_base = (NEW_CTX_OFFSET_ONE + g_kBlockCat2CtxOffsetOne[res_prop] as i32) as usize;
+
+            enc.encode_bin(&mut enc_ctx[cbf_base + 3], 1);
+            enc.encode_bin(&mut enc_ctx[map_base], 1);
+            enc.encode_bin(&mut enc_ctx[last_base], 1);
+            let (left, right) = enc_ctx.split_at_mut(one_base + 5);
+            enc.encode_single_level(&mut left[one_base + 1], &mut right[0], 20);
+            let payload = enc.finish();
+
+            let neigh = SWelsNeighAvail::default();
+            let mut nzc_cache = [0u8; 48];
+            let mut coeffs = [0i32; 64];
+            let mut cbf_dc = MbArray::new(MbDims::new(1, 1), 0u16);
+            let mb_type = [MB_TYPE_INTRA4x4];
+            let ret = run_cabac_test(
+                &payload,
+                false,
+                |_| {},
+                |ctx| {
+                    ParseResidualBlockCabac(
+                        &neigh,
+                        &mut nzc_cache,
+                        16,
+                        4,
+                        &g_kuiChromaDcScan,
+                        CHROMA_DC_U,
+                        &mut coeffs,
+                        51,
+                        ctx,
+                        0,
+                        1,
+                        &mut cbf_dc,
+                        &mb_type,
+                    )
+                },
+            );
+            assert_eq!(ret, ERR_NONE);
+            assert_eq!(coeffs[0], (20 * g_kuiDequantCoeff[51][0] as i32) >> 1);
+            assert_eq!(coeffs[0], 35_840);
+        }
+    }
 }

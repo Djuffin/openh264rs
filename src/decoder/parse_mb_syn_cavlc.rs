@@ -45,17 +45,43 @@ use crate::safe::bits::BsCursor;
 // Constants & Error Codes
 // ============================================================================
 
+/// Output element type for dequantized transform coefficients: `i16` on the
+/// 8-bit fast path and `i32` for >8-bit High 10 decoding (ITU-T H.264 8.5.12).
+pub trait ScaledCoeff: Copy + Default {
+    const ZERO: Self;
+    fn from_i64(v: i64) -> Self;
+}
+
+impl ScaledCoeff for i16 {
+    const ZERO: Self = 0;
+
+    #[inline(always)]
+    fn from_i64(v: i64) -> Self {
+        v as i16
+    }
+}
+
+impl ScaledCoeff for i32 {
+    const ZERO: Self = 0;
+
+    #[inline(always)]
+    fn from_i64(v: i64) -> Self {
+        v as i32
+    }
+}
+
 pub const MAX_LEVEL_PREFIX: i32 = 15;
 /// ITU-T H.264 9.2.2.1 Note: in High-family profiles `level_prefix` may reach
-/// `11 + bit_depth` (`19` for 8-bit video), whereas Baseline, Main, and Extended
-/// cap `level_prefix` at 15 (A.2.1–A.2.3). Departs from upstream
-/// `parse_mb_syn_cavlc.cpp:48`.
+/// `11 + bit_depth` (`19` for 8-bit, `20` for 9-bit, `21` for 10-bit), whereas
+/// Baseline, Main, and Extended cap `level_prefix` at 15 (A.2.1–A.2.3). Departs
+/// from upstream `parse_mb_syn_cavlc.cpp:48`.
+#[cfg(test)]
 pub const MAX_LEVEL_PREFIX_HIGH: i32 = 19;
 
 #[inline(always)]
-pub const fn max_level_prefix_for_profile(profile_idc: u8) -> i32 {
+pub const fn max_level_prefix_for_profile(profile_idc: u8, bit_depth: u8) -> i32 {
     match profile_idc {
-        100 | 110 | 122 | 244 | 44 | 86 => MAX_LEVEL_PREFIX_HIGH,
+        100 | 110 | 122 | 244 | 44 | 86 => 11 + bit_depth as i32,
         _ => MAX_LEVEL_PREFIX,
     }
 }
@@ -2395,9 +2421,9 @@ pub fn GetMbResProperty(pMBproperty: &mut i32, pResidualProperty: &mut i32, bCav
 /// 4x4 inverse Hadamard + dequantization for Intra-16x16 Luma DC taking unscaled
 /// `i32` levels (`dc[k]` for 4x4 sub-block `k` at `pBlock[k << 4]`), avoiding
 /// premature `as i16` narrowing before the H.264 8.5.12.1 `>> 6` shift.
-pub fn WelsLumaDcDequantIdct(
+pub fn WelsLumaDcDequantIdct<T: ScaledCoeff>(
     dc: &[i32; 16],
-    pBlock: &mut [i16],
+    pBlock: &mut [T],
     uiQp: u8,
     pCtx: &mut SliceCtx<'_>,
 ) {
@@ -2440,26 +2466,30 @@ pub fn WelsLumaDcDequantIdct(
         let kiZ2 = iTemp[kiI4].wrapping_sub(iTemp[8 + kiI4]);
         let kiZ3 = iTemp[kiI4].wrapping_add(iTemp[8 + kiI4]);
 
-        pBlock[kiOffset] = (kiZ0
-            .wrapping_add(kiZ3)
-            .wrapping_mul(kiQMul)
-            .wrapping_add(1 << 5)
-            >> 6) as i16;
-        pBlock[kiYOffset[1] + kiOffset] = (kiZ1
-            .wrapping_add(kiZ2)
-            .wrapping_mul(kiQMul)
-            .wrapping_add(1 << 5)
-            >> 6) as i16;
-        pBlock[kiYOffset[2] + kiOffset] = (kiZ1
-            .wrapping_sub(kiZ2)
-            .wrapping_mul(kiQMul)
-            .wrapping_add(1 << 5)
-            >> 6) as i16;
-        pBlock[kiYOffset[3] + kiOffset] = (kiZ0
-            .wrapping_sub(kiZ3)
-            .wrapping_mul(kiQMul)
-            .wrapping_add(1 << 5)
-            >> 6) as i16;
+        pBlock[kiOffset] = T::from_i64(
+            kiZ0.wrapping_add(kiZ3)
+                .wrapping_mul(kiQMul)
+                .wrapping_add(1 << 5)
+                >> 6,
+        );
+        pBlock[kiYOffset[1] + kiOffset] = T::from_i64(
+            kiZ1.wrapping_add(kiZ2)
+                .wrapping_mul(kiQMul)
+                .wrapping_add(1 << 5)
+                >> 6,
+        );
+        pBlock[kiYOffset[2] + kiOffset] = T::from_i64(
+            kiZ1.wrapping_sub(kiZ2)
+                .wrapping_mul(kiQMul)
+                .wrapping_add(1 << 5)
+                >> 6,
+        );
+        pBlock[kiYOffset[3] + kiOffset] = T::from_i64(
+            kiZ0.wrapping_sub(kiZ3)
+                .wrapping_mul(kiQMul)
+                .wrapping_add(1 << 5)
+                >> 6,
+        );
     }
 }
 
@@ -2594,11 +2624,28 @@ pub fn CavlcGetLevelVal(
 
         let mut iLevelSuffix: i32 = 0;
         if iSuffixLengthSize > 0 {
-            if pBitsCache.uiRemainBits <= 16 {
-                SHIFT_BUFFER(pBitsCache);
+            if iSuffixLengthSize <= 16 {
+                if pBitsCache.uiRemainBits <= 16 {
+                    SHIFT_BUFFER(pBitsCache);
+                }
+                iLevelSuffix = (pBitsCache.uiCache32Bit >> (32 - iSuffixLengthSize)) as i32;
+                POP_BUFFER(pBitsCache, iSuffixLengthSize as u32);
+            } else {
+                // High 10 9/10-bit escape prefixes (20, 21) use 17- and 18-bit suffixes,
+                // exceeding a single 16-bit SHIFT_BUFFER refill. Read 16 bits then the tail.
+                if pBitsCache.uiRemainBits <= 16 {
+                    SHIFT_BUFFER(pBitsCache);
+                }
+                let hi = (pBitsCache.uiCache32Bit >> 16) as i32;
+                POP_BUFFER(pBitsCache, 16);
+                let rem = iSuffixLengthSize - 16;
+                if pBitsCache.uiRemainBits <= 16 {
+                    SHIFT_BUFFER(pBitsCache);
+                }
+                let lo = (pBitsCache.uiCache32Bit >> (32 - rem)) as i32;
+                POP_BUFFER(pBitsCache, rem as u32);
+                iLevelSuffix = (hi << rem) | lo;
             }
-            iLevelSuffix = (pBitsCache.uiCache32Bit >> (32 - iSuffixLengthSize)) as i32;
-            POP_BUFFER(pBitsCache, iSuffixLengthSize as u32);
             iUsedBits += iSuffixLengthSize;
         }
 
@@ -2714,7 +2761,7 @@ pub fn CavlcGetRunBefore(
 }
 
 #[inline(always)]
-pub fn WelsResidualBlockCavlc(
+pub fn WelsResidualBlockCavlc<T: ScaledCoeff>(
     pVlcTable: &SVlcTable,
     pNonZeroCountCache: &mut [u8; 48],
     buf: &[u8],
@@ -2723,7 +2770,7 @@ pub fn WelsResidualBlockCavlc(
     iMaxNumCoeff: i32,
     kpZigzagTable: &[u8],
     mut iResidualProperty: i32,
-    pTCoeff: &mut [i16],
+    pTCoeff: &mut [T],
     uiQp: u8,
     pCtx: &mut SliceCtx<'_>,
 ) -> i32 {
@@ -2798,7 +2845,12 @@ pub fn WelsResidualBlockCavlc(
     let custom_dequant = &pCtx.pDequant_coeff_buffer4x4[iMbResProperty as usize][uiQp as usize];
     let default_dequant = &g_kuiDequantCoeff[uiQp as usize];
 
-    let max_level_prefix = max_level_prefix_for_profile(pCtx.sps.uiProfileIdc);
+    let comp_bit_depth = if iResidualProperty == CHROMA_DC || iResidualProperty == CHROMA_AC {
+        pCtx.sps.uiBitDepthChroma
+    } else {
+        pCtx.sps.uiBitDepthLuma
+    };
+    let max_level_prefix = max_level_prefix_for_profile(pCtx.sps.uiProfileIdc, comp_bit_depth);
     let res = CavlcGetLevelVal(
         &mut iLevel,
         &mut sReadBitsCache,
@@ -2860,12 +2912,12 @@ pub fn WelsResidualBlockCavlc(
         };
         for j in 0..4 {
             let idx = kpZigzagTable[j] as usize;
-            pTCoeff[idx] = (h[idx >> 4].wrapping_mul(mul0) >> shift) as i16;
+            pTCoeff[idx] = T::from_i64(h[idx >> 4].wrapping_mul(mul0) >> shift);
         }
     } else if iResidualProperty == I16_LUMA_DC {
         // Keep Intra-16x16 Luma DC levels in `i32`/`i64` through the 4x4 Hadamard
-        // and dequantization shift (`>> 6`), casting `as i16` only on the final
-        // scaled output (ITU-T H.264 8.5.12.1).
+        // and dequantization shift (`>> 6`), narrowing only on the final scaled
+        // output (ITU-T H.264 8.5.12.1).
         let mut dc = [0i32; 16];
         for i in (0..(uiTotalCoeff as usize)).rev() {
             iCoeffNum += iRun[i] + 1;
@@ -2877,13 +2929,13 @@ pub fn WelsResidualBlockCavlc(
         for i in (0..(uiTotalCoeff as usize)).rev() {
             iCoeffNum += iRun[i] + 1;
             let j = kpZigzagTable[iCoeffNum as usize] as usize;
-            pTCoeff[j] = (iLevel[i] as i64 * default_dequant[j & 0x07] as i64) as i16;
+            pTCoeff[j] = T::from_i64(iLevel[i] as i64 * default_dequant[j & 0x07] as i64);
         }
     } else {
         for i in (0..(uiTotalCoeff as usize)).rev() {
             iCoeffNum += iRun[i] + 1;
             let j = kpZigzagTable[iCoeffNum as usize] as usize;
-            pTCoeff[j] = ((iLevel[i] as i64 * custom_dequant[j] as i64 + 8) >> 4) as i16;
+            pTCoeff[j] = T::from_i64((iLevel[i] as i64 * custom_dequant[j] as i64 + 8) >> 4);
         }
     }
     ERR_NONE
@@ -2891,7 +2943,7 @@ pub fn WelsResidualBlockCavlc(
 
 /// C++: `WelsResidualBlockCavlc8x8`, `parse_mb_syn_cavlc.cpp`.
 #[inline(always)]
-pub fn WelsResidualBlockCavlc8x8(
+pub fn WelsResidualBlockCavlc8x8<T: ScaledCoeff>(
     pVlcTable: &SVlcTable,
     pNonZeroCountCache: &mut [u8; 48],
     buf: &[u8],
@@ -2900,7 +2952,7 @@ pub fn WelsResidualBlockCavlc8x8(
     iMaxNumCoeff: i32,
     kpZigzagTable: &[u8],
     mut iResidualProperty: i32,
-    pTCoeff: &mut [i16],
+    pTCoeff: &mut [T],
     iIdx4x4: i32,
     uiQp: u8,
     pCtx: &mut SliceCtx<'_>,
@@ -2976,7 +3028,8 @@ pub fn WelsResidualBlockCavlc8x8(
         &g_kuiDequantCoeff8x8[qp_mod6][..]
     };
 
-    let max_level_prefix = max_level_prefix_for_profile(pCtx.sps.uiProfileIdc);
+    let max_level_prefix =
+        max_level_prefix_for_profile(pCtx.sps.uiProfileIdc, pCtx.sps.uiBitDepthLuma);
     let res = CavlcGetLevelVal(
         &mut iLevel,
         &mut sReadBitsCache,
@@ -3027,7 +3080,7 @@ pub fn WelsResidualBlockCavlc8x8(
             iCoeffNum += iRun[i] + 1;
             let j = (iCoeffNum << 2) + iIdx4x4;
             let j = kpZigzagTable[j as usize] as usize;
-            pTCoeff[j] = ((iLevel[i] as i64 * kpDequantCoeff[j] as i64) << shift) as i16;
+            pTCoeff[j] = T::from_i64((iLevel[i] as i64 * kpDequantCoeff[j] as i64) << shift);
         }
     } else {
         let round = 1i64 << (5 - qp_div6);
@@ -3036,7 +3089,8 @@ pub fn WelsResidualBlockCavlc8x8(
             iCoeffNum += iRun[i] + 1;
             let j = (iCoeffNum << 2) + iIdx4x4;
             let j = kpZigzagTable[j as usize] as usize;
-            pTCoeff[j] = ((iLevel[i] as i64 * kpDequantCoeff[j] as i64 + round) >> shift) as i16;
+            pTCoeff[j] =
+                T::from_i64((iLevel[i] as i64 * kpDequantCoeff[j] as i64 + round) >> shift);
         }
     }
 
@@ -3453,21 +3507,194 @@ mod tests {
                 &mut cache_non_high,
                 1,
                 0,
-                max_level_prefix_for_profile(66)
+                max_level_prefix_for_profile(66, 8)
             ),
             -1
         );
-        assert_eq!(max_level_prefix_for_profile(77), 15);
-        assert_eq!(max_level_prefix_for_profile(100), 19);
+        assert_eq!(max_level_prefix_for_profile(77, 8), 15);
+        assert_eq!(max_level_prefix_for_profile(100, 8), 19);
+        assert_eq!(max_level_prefix_for_profile(110, 8), 19);
+        assert_eq!(max_level_prefix_for_profile(110, 9), 20);
+        assert_eq!(max_level_prefix_for_profile(110, 10), 21);
 
-        // Prefix 20 (> 19) is rejected even in High profile.
+        // Prefix 20 (> 19) is rejected for 8-bit High profile, accepted for 9/10-bit High 10.
         let mut p20 = BitPacker::new();
-        p20.push_prefix_and_suffix(20, 0, 16);
+        p20.push_prefix_and_suffix(20, 0, 17);
         let mut cache_over = p20.cache_at(0);
         assert_eq!(
             CavlcGetLevelVal(&mut levels, &mut cache_over, 1, 0, MAX_LEVEL_PREFIX_HIGH),
             -1
         );
+    }
+
+    #[test]
+    fn test_cavlc_high10_level_prefix_20_and_21_across_refill_boundaries() {
+        // Test 17-bit suffix (prefix=20, 9-bit) and 18-bit suffix (prefix=21, 10-bit)
+        // across every possible starting bit offset 0..24 so the 2-chunk suffix read
+        // exercises uiRemainBits above, at, and below 16.
+        let cases = [
+            // (prefix, suffix, suffix_bits, max_prefix)
+            (20usize, 0x1_5A5Au32, 17usize, max_level_prefix_for_profile(110, 9)),
+            (20, 0x1_FFFF, 17, max_level_prefix_for_profile(110, 9)),
+            (21, 0x2_B3C5, 18, max_level_prefix_for_profile(110, 10)),
+            (21, 0x3_FFFF, 18, max_level_prefix_for_profile(110, 10)),
+        ];
+        for (prefix, suffix, suffix_bits, max_prefix) in cases {
+            // Clause 9.2.2 with suffixLength == 0, i == 0, trailingOnes == 0:
+            // levelCode = (Min(15, prefix) << 0) + suffix + 15 (prefix >= 15 && suffixLength == 0)
+            //             + ((1 << (prefix - 3)) - 4096) + 2.
+            let expected_code = 30 + suffix as i32 + ((1 << (prefix - 3)) - 4096) + 2;
+            let expected_lev = if (expected_code & 1) == 0 {
+                (expected_code + 2) >> 1
+            } else {
+                (-expected_code - 1) >> 1
+            };
+            for pad_bits in 0..24usize {
+                let mut packer = BitPacker::new();
+                packer.push_bits(0xAAAA_AAu32, pad_bits);
+                packer.push_prefix_and_suffix(prefix, suffix, suffix_bits);
+                // Sentinel bits after the level to detect over/under-consumption.
+                packer.push_bits(0b1010_0101, 8);
+
+                let mut cache = packer.cache_at(pad_bits);
+                let mut levels = [0i32; 16];
+                let used = CavlcGetLevelVal(&mut levels, &mut cache, 1, 0, max_prefix);
+                assert_eq!(
+                    used,
+                    (prefix + 1 + suffix_bits) as i32,
+                    "used bits prefix={prefix} pad={pad_bits}"
+                );
+                assert_eq!(
+                    levels[0], expected_lev,
+                    "level prefix={prefix} suffix={suffix:#x} pad={pad_bits}"
+                );
+                // Verify the next 8 bits in the cache match our sentinel 0xA5.
+                if cache.uiRemainBits < 8 {
+                    SHIFT_BUFFER(&mut cache);
+                }
+                assert_eq!(
+                    cache.uiCache32Bit >> 24,
+                    0xA5,
+                    "post-level stream alignment prefix={prefix} pad={pad_bits}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_cavlc_i32_dequant_high10_qp_prime_0_to_63_exceeds_i16() {
+        use crate::decoder::decode_slice::{g_kuiZigzagScan, g_kuiZigzagScan8x8};
+
+        // 1. 4x4 flat dequant at QP'Y = 63 (QPY = 51, 10-bit): level = +5 at pos 0 -> 5 * 14336 = 71680 (> i16::MAX).
+        {
+            let mut packer = BitPacker::new();
+            packer.push_bits(0b000101, 6); // nC=0 coeff_token: TotalCoeff=1, TrailingOnes=0
+            // suffixLength=0, i==0, t1==0 => levelCode = prefix + 2; want lev=+5 => levelCode=8 => prefix=6.
+            packer.push_prefix_and_suffix(6, 0, 0);
+            packer.push_bits(0b1, 1); // total_zeros = 0
+            let mut bs = BsCursor::init(&packer.bytes, (packer.bytes.len() * 8) as i32).unwrap();
+            bs.start_cavlc();
+
+            let mut nzc = [0u8; 48];
+            let mut coeffs = [0i32; 16];
+            let ret = with_test_slice_ctx(
+                false,
+                |_| {},
+                |view| {
+                    WelsResidualBlockCavlc(
+                        view.pVlcTable,
+                        &mut nzc,
+                        &packer.bytes,
+                        &mut bs,
+                        0,
+                        16,
+                        &g_kuiZigzagScan,
+                        LUMA_DC_AC_INTRA,
+                        &mut coeffs,
+                        63,
+                        view,
+                    )
+                },
+            );
+            assert_eq!(ret, ERR_NONE);
+            assert_eq!(coeffs[0], 5 * g_kuiDequantCoeff[63][0] as i32);
+            assert_eq!(coeffs[0], 71_680);
+        }
+
+        // 2. 4x4 custom scaling at QP'Y = 63 with max weight 255: level = -2 at pos 0.
+        // mul = 255 * 14336 = 3_655_680; ((-2 * 3_655_680) + 8) >> 4 = -456_960 (< i16::MIN).
+        {
+            let mut packer = BitPacker::new();
+            packer.push_bits(0b000101, 6); // TotalCoeff=1, TrailingOnes=0
+            // Want lev=-2 => levelCode=3 => prefix=1 (with +2 offset).
+            packer.push_prefix_and_suffix(1, 0, 0);
+            packer.push_bits(0b1, 1); // total_zeros = 0
+            let mut bs = BsCursor::init(&packer.bytes, (packer.bytes.len() * 8) as i32).unwrap();
+            bs.start_cavlc();
+
+            let mut nzc = [0u8; 48];
+            let mut coeffs = [0i32; 16];
+            let ret = with_test_slice_ctx(
+                true,
+                |w| {
+                    w.dequant_coeff_buffer4x4[0][63][0] = 255 * g_kuiDequantCoeff[63][0] as u32;
+                },
+                |view| {
+                    WelsResidualBlockCavlc(
+                        view.pVlcTable,
+                        &mut nzc,
+                        &packer.bytes,
+                        &mut bs,
+                        0,
+                        16,
+                        &g_kuiZigzagScan,
+                        LUMA_DC_AC_INTRA,
+                        &mut coeffs,
+                        63,
+                        view,
+                    )
+                },
+            );
+            assert_eq!(ret, ERR_NONE);
+            assert_eq!(coeffs[0], -456_960);
+        }
+
+        // 3. 8x8 dequant at QP'Y = 63 (shift = 63/6 - 6 = 4): level = +10 -> 10 * g_kuiDequantCoeff8x8[3][0] << 4.
+        {
+            let mut packer = BitPacker::new();
+            packer.push_bits(0b000101, 6); // TotalCoeff=1, TrailingOnes=0
+            // Want lev=+10 => levelCode=18 => prefix=14, suffixLength=0 => 4-bit suffix = 18 - 14 - 2 = 2.
+            packer.push_prefix_and_suffix(14, 2, 4);
+            packer.push_bits(0b1, 1); // total_zeros = 0
+            let mut bs = BsCursor::init(&packer.bytes, (packer.bytes.len() * 8) as i32).unwrap();
+            bs.start_cavlc();
+
+            let mut nzc = [0u8; 48];
+            let mut coeffs = [0i32; 64];
+            let ret = with_test_slice_ctx(
+                false,
+                |_| {},
+                |view| {
+                    WelsResidualBlockCavlc8x8(
+                        view.pVlcTable,
+                        &mut nzc,
+                        &packer.bytes,
+                        &mut bs,
+                        0,
+                        16,
+                        &g_kuiZigzagScan8x8,
+                        LUMA_DC_AC_INTRA_8,
+                        &mut coeffs,
+                        0,
+                        63,
+                        view,
+                    )
+                },
+            );
+            assert_eq!(ret, ERR_NONE);
+            assert_eq!(coeffs[0], (10 * g_kuiDequantCoeff8x8[3][0] as i32) << 4);
+            assert!(coeffs[0] > i16::MAX as i32);
+        }
     }
 
     #[test]

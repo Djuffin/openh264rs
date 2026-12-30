@@ -626,7 +626,7 @@ pub struct SliceCtx<'a> {
     pub sps: &'a SSps,
     pub pps: &'a SPps,
     pub pVlcTable: &'a SVlcTable,
-    pub pDequant_coeff_buffer4x4: &'a [[[u32; 16]; 52]; 6],
+    pub pDequant_coeff_buffer4x4: &'a [[[u32; 16]; 64]; 6],
     pub pDequant_coeff_buffer8x8: &'a [[[u16; 64]; 6]; 6],
     pub pGetI16x16LumaPredFunc: &'a [PGetIntraPredFunc; 7],
     pub pGetI4x4LumaPredFunc: &'a [PGetIntraPredFunc; 14],

@@ -248,7 +248,9 @@ pub fn WelsCabacContextInit(
     } else {
         (iCabacInitIdc + 1) as usize
     };
-    let qp_idx = iQp as usize;
+    // ITU-T H.264 Clause 9.3.1.1 Eq. 9-1: SliceQPY is clamped to [0, 51] when
+    // initializing CABAC contexts (High 10 permits SliceQPY down to -QpBdOffsetY).
+    let qp_idx = iQp.clamp(0, WELS_QP_MAX) as usize;
     let model_idx = iIdx;
     *active = G_WELS_CABAC_CONTEXTS[model_idx][qp_idx];
 }
@@ -443,41 +445,47 @@ fn decode_exp_bypass_vals(
     pos: usize,
     range: u32,
     low: u64,
-    mut iCount: i32,
+    iCount: i32,
 ) -> Result<(u32, usize, u64), i32> {
+    // ITU-T H.264 9.3.2.3: 10-bit transform levels at QP'Y = 0 can exceed 2^17
+    // (prefix length up to ~20). Capping at 24 handles all valid High 10 levels
+    // without i32 overflow while still rejecting runaway streams.
+    const MAX_EXP_BYPASS_COUNT: u32 = 24;
+
     let mut eng = SWelsCabacDecEngine {
         uiOffset: low,
         pos,
         uiRange: range,
     };
-    let mut iSymTmp: i32 = 0;
-    let mut iSymTmp2: i32 = 0;
+    let mut count: u32 = iCount as u32;
+    let mut sym_tmp: u32 = 0;
+    let mut sym_tmp2: u32 = 0;
 
     loop {
         let uiCode = eng.decode_bypass(win)?;
         if uiCode == 1 {
-            iSymTmp += 1 << iCount;
-            iCount += 1;
+            sym_tmp += 1u32 << count;
+            count += 1;
         }
-        if uiCode == 0 || iCount == 16 {
+        if uiCode == 0 || count == MAX_EXP_BYPASS_COUNT {
             break;
         }
     }
 
-    if iCount == 16 {
+    if count == MAX_EXP_BYPASS_COUNT {
         return Err(GENERATE_ERROR_NO(
             ERR_LEVEL_MB_DATA,
             ERR_CABAC_UNEXPECTED_VALUE,
         ));
     }
 
-    while iCount > 0 {
-        iCount -= 1;
+    while count > 0 {
+        count -= 1;
         let uiCode = eng.decode_bypass(win)?;
-        iSymTmp2 = (iSymTmp2 << 1) | (uiCode as i32);
+        sym_tmp2 = (sym_tmp2 << 1) | uiCode;
     }
 
-    Ok(((iSymTmp + iSymTmp2) as u32, eng.pos, eng.uiOffset))
+    Ok((sym_tmp + sym_tmp2, eng.pos, eng.uiOffset))
 }
 
 impl SWelsCabacDecEngine {
@@ -898,5 +906,90 @@ mod tests {
             // Nothing was written into the engine.
             assert_eq!(engine, SWelsCabacDecEngine::default());
         }
+    }
+
+    #[test]
+    fn cabac_context_init_clamps_negative_slice_qp_to_zero() {
+        let mut active = [SWelsCabacCtx::default(); WELS_CONTEXT_COUNT];
+        for (slice_type, cabac_init_idc, model_idx) in [
+            (crate::decoder::slice::EWelsSliceType::I_SLICE as u8, 0, 0),
+            (crate::decoder::slice::EWelsSliceType::P_SLICE as u8, 0, 1),
+            (crate::decoder::slice::EWelsSliceType::P_SLICE as u8, 2, 3),
+        ] {
+            for neg_qp in [-12, -6, -1, 0] {
+                WelsCabacContextInit(&mut active, slice_type, cabac_init_idc, neg_qp);
+                assert_eq!(
+                    active, G_WELS_CABAC_CONTEXTS[model_idx][0],
+                    "slice_type={slice_type} init={cabac_init_idc} qp={neg_qp}"
+                );
+            }
+            WelsCabacContextInit(&mut active, slice_type, cabac_init_idc, 51);
+            assert_eq!(active, G_WELS_CABAC_CONTEXTS[model_idx][51]);
+        }
+    }
+
+    /// Packs a raw bypass bin sequence into bytes for `InitCabacDecEngineFromBS`
+    /// with `uiRange = 0x1FE` (when range stays 0x1FE and all bins are equiprobable
+    /// bypass bits, each bypass bin corresponds directly to one MSB of the bitstream
+    /// provided we track the arithmetic offset accurately — specifically, with
+    /// `range = 256` (`0x100`), `low2 >= 0x100 << 40` is an exact test of the next bit!).
+    fn engine_for_bypass_bits(bits: &[u8]) -> (Vec<u8>, SWelsCabacDecEngine) {
+        let mut bytes = vec![0u8; bits.len().div_ceil(8).max(8) + 8];
+        for (i, &b) in bits.iter().enumerate() {
+            if b != 0 {
+                bytes[i / 8] |= 1 << (7 - (i % 8));
+            }
+        }
+        // With uiRange = 0x100 (256), `range << 40 = 1 << 48`.
+        // `decode_bypass` shifts `uiOffset` left by 1, compares bit 48 (`>= 1 << 48`),
+        // and clears bit 48 when 1 — reading the primed bitstream verbatim 1 bit per call!
+        let init5 = ((bytes[0] as u64) << 32)
+            | ((bytes[1] as u64) << 24)
+            | ((bytes[2] as u64) << 16)
+            | ((bytes[3] as u64) << 8)
+            | (bytes[4] as u64);
+        let eng = SWelsCabacDecEngine {
+            uiRange: 0x100,
+            // Place the first bit at bit 47 so `low << 1` puts it at bit 48 (`0x100 << 40`).
+            uiOffset: ((init5 << 1) | 1) << 7,
+            pos: 5,
+        };
+        (bytes, eng)
+    }
+
+    #[test]
+    fn decode_exp_bypass_supports_high10_levels_above_65535() {
+        // Test UEG0 (k = 0) values exceeding the old 16-bit cap (65535):
+        // - 131_072 = (2^17 - 1) + 1  -> 17 ones, 0, then 17-bit suffix 1
+        // - 262_144 = (2^18 - 1) + 1  -> 18 ones, 0, then 18-bit suffix 1
+        // - 524_286 = (2^18 - 1) + (2^18 - 1) -> 18 ones, 0, 18 ones
+        for (ones, suffix, expected) in [
+            (17u32, 1u32, 131_072u32),
+            (18, 1, 262_144),
+            (18, (1 << 18) - 1, 524_286),
+            (20, 0xABCDE, ((1u32 << 20) - 1) + 0xABCDE),
+        ] {
+            let mut bits = vec![1u8; ones as usize];
+            bits.push(0);
+            for shift in (0..ones).rev() {
+                bits.push(((suffix >> shift) & 1) as u8);
+            }
+            let (win, mut eng) = engine_for_bypass_bits(&bits);
+            let got = eng
+                .decode_exp_bypass(&win, 0)
+                .expect("High 10 UEG0 value should decode");
+            assert_eq!(got, expected, "ones={ones} suffix={suffix:#x}");
+        }
+
+        // 24 consecutive ones must be rejected with ERR_CABAC_UNEXPECTED_VALUE.
+        let bits = vec![1u8; 25];
+        let (win, mut eng) = engine_for_bypass_bits(&bits);
+        assert_eq!(
+            eng.decode_exp_bypass(&win, 0),
+            Err(GENERATE_ERROR_NO(
+                ERR_LEVEL_MB_DATA,
+                ERR_CABAC_UNEXPECTED_VALUE
+            ))
+        );
     }
 }
