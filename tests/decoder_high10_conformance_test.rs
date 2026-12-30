@@ -782,7 +782,7 @@ impl SynthCabacEnc {
             self.bits.push(0);
         }
         let mut bytes = Vec::with_capacity(self.bits.len() / 8);
-        for chunk in self.bits.chunks_exact(8) {
+        for chunk in self.bits.as_chunks::<8>().0 {
             let mut b = 0u8;
             for &bit in chunk {
                 b = (b << 1) | bit;
@@ -881,8 +881,10 @@ fn maybe_check_against_ffmpeg(label: &str, bs: &[u8], pix_fmt: &str, got_bytes: 
     );
     if got_bytes != want_bytes {
         let first_diff = got_bytes
-            .chunks_exact(2)
-            .zip(want_bytes.chunks_exact(2))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .zip(want_bytes.as_chunks::<2>().0.iter())
             .position(|(a, b)| a != b)
             .unwrap_or(0);
         let g = u16::from_le_bytes([got_bytes[first_diff * 2], got_bytes[first_diff * 2 + 1]]);
@@ -1020,8 +1022,8 @@ pub(crate) fn test_h10_synth_9bit_intra_inter_mc_deblock() {
     assert_eq!(frames, 2);
     assert_eq!(dims, vec![(32, 16), (32, 16)]);
     // Verify all 9-bit samples stay within [0, 511].
-    for chunk in bytes.chunks_exact(2) {
-        let v = u16::from_le_bytes([chunk[0], chunk[1]]);
+    for &chunk in bytes.as_chunks::<2>().0 {
+        let v = u16::from_le_bytes(chunk);
         assert!(v <= 511, "9-bit sample out of range: {v}");
     }
     assert_eq!(
@@ -1110,8 +1112,8 @@ pub(crate) fn test_h10_synth_monochrome_even_crop_and_weighted_p() {
     assert_eq!(full_bytes.len(), frame_stride * 2);
     for f in 0..2 {
         let uv_slice = &full_bytes[f * frame_stride + y_frame_bytes..(f + 1) * frame_stride];
-        for chunk in uv_slice.chunks_exact(2) {
-            assert_eq!(u16::from_le_bytes([chunk[0], chunk[1]]), 512);
+        for &chunk in uv_slice.as_chunks::<2>().0 {
+            assert_eq!(u16::from_le_bytes(chunk), 512);
         }
     }
     assert_eq!(
@@ -1161,8 +1163,8 @@ pub(crate) fn test_h10_synth_monochrome_odd_crop() {
     assert_eq!(full_bytes.len(), frame_stride * 2);
     for f in 0..2 {
         let uv_slice = &full_bytes[f * frame_stride + y_frame_bytes..(f + 1) * frame_stride];
-        for chunk in uv_slice.chunks_exact(2) {
-            assert_eq!(u16::from_le_bytes([chunk[0], chunk[1]]), 512);
+        for &chunk in uv_slice.as_chunks::<2>().0 {
+            assert_eq!(u16::from_le_bytes(chunk), 512);
         }
     }
 }
@@ -1289,8 +1291,11 @@ pub(crate) fn test_h10_synth_ipcm_clause_8_7_2_deblocking() {
     assert_eq!(frames, 1);
     assert_eq!(dims, vec![(32, 16)]);
     let samples: Vec<u16> = bytes
-        .chunks_exact(2)
-        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .copied()
+        .map(u16::from_le_bytes)
         .collect();
     // Row 0 luma boundary at x = 15 | 16.
     assert_eq!((samples[14], samples[15], samples[16], samples[17]), (300, 303, 310, 313));

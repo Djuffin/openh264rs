@@ -3493,7 +3493,7 @@ mod tests {
                 self.bits.push(0);
             }
             let mut bytes = Vec::with_capacity(self.bits.len() / 8 + 8);
-            for chunk in self.bits.chunks_exact(8) {
+            for chunk in self.bits.as_chunks::<8>().0 {
                 let mut byte = 0u8;
                 for &b in chunk {
                     byte = (byte << 1) | b;

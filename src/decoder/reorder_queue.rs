@@ -186,7 +186,8 @@ pub fn stamp_dst_planes_reader(
                 slices[1].get(off1..off1.checked_add(uv_ext)?)?.as_ptr(),
                 slices[2].get(off2..off2.checked_add(uv_ext)?)?.as_ptr(),
             ]
-        } else if let Some(slices) = pic.finalized_planes_u16() {
+        } else {
+            let slices = pic.finalized_planes_u16()?;
             if slices.iter().any(|s| s.is_empty()) {
                 return None;
             }
@@ -204,8 +205,6 @@ pub fn stamp_dst_planes_reader(
                     .as_ptr()
                     .cast::<u8>(),
             ]
-        } else {
-            return None;
         };
         Some((ptrs, [off0, off1, off2]))
     };

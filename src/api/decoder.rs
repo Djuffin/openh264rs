@@ -1204,22 +1204,22 @@ impl Decoder {
 
     /// Returns the decoder's actual H.264 capability descriptor (`WelsGetDecoderCapability`).
     ///
-    /// Advertises Progressive High Profile (`profile_idc = 100`, `constraint_set4_flag = 1`,
-    /// ITU-T H.264 Annex A.2.4.1) at Level 5.2 (`level_idc = 52`), matching what `ParseSps`
-    /// and `GetLevelLimits` actually decode (8-bit 4:2:0/4:0:0 progressive, CABAC, B-slices,
-    /// 8x8 transform, custom scaling lists, weighted prediction; no interlaced/MBAFF and no
-    /// redundant pictures). High Profile `MaxCPB` and `MaxBR` include Annex A.3.3's 1.25x
-    /// factor over Table A-1's 240,000 base.
+    /// Advertises Progressive High 10 Profile (`profile_idc = 110`, `constraint_set4_flag = 1`,
+    /// ITU-T H.264 Annex A.2.5.1) at Level 5.2 (`level_idc = 52`), matching what `ParseSps`
+    /// and `GetLevelLimits` actually decode (8/9/10-bit uniform 4:2:0 and 4:0:0 progressive,
+    /// CABAC, B-slices, 8x8 transform, custom scaling lists, weighted prediction; no
+    /// interlaced/MBAFF and no redundant pictures). High 10 Profile `MaxCPB` and `MaxBR`
+    /// include Annex A.3.3's 3.0x factor over Table A-1's 240,000 base.
     pub const fn capability() -> SDecoderCapability {
         SDecoderCapability {
-            iProfileIdc: 100,
+            iProfileIdc: 110,
             iProfileIop: 0x08,
             iLevelIdc: 52,
             iMaxMbps: 2_073_600,
             iMaxFs: 36_864,
-            iMaxCpb: 300_000,
+            iMaxCpb: 720_000,
             iMaxDpb: 184_320,
-            iMaxBr: 300_000,
+            iMaxBr: 720_000,
             bRedPicCap: false,
         }
     }
