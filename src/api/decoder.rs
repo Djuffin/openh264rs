@@ -1150,6 +1150,25 @@ impl Decoder {
         ))
     }
 
+    pub(crate) fn slice_yuv_planes_u16(
+        &self,
+        dst: &[*const u8; 3],
+        y_len: usize,
+        uv_len: usize,
+    ) -> Option<(&[u16], &[u16], &[u16])> {
+        let out = self.last_output.as_ref()?;
+        if dst[0].is_null() || dst.map(|p| p as usize) != out.dst {
+            return None;
+        }
+        let planes = out.pic.finalized_planes_u16()?;
+        let [off0, off1, off2] = out.offsets;
+        Some((
+            planes[0].get(off0..off0.checked_add(y_len)?)?,
+            planes[1].get(off1..off1.checked_add(uv_len)?)?,
+            planes[2].get(off2..off2.checked_add(uv_len)?)?,
+        ))
+    }
+
     pub(crate) fn slice_parser_nal_lengths(&self, ptr: *const i32, count: usize) -> &[i32] {
         let Some(DecoderSession::Single(p_ctx)) = self.session.as_ref() else {
             return &[];
@@ -1539,6 +1558,7 @@ fn ReorderPicturesInDisplay(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api::types::EVideoFormatType;
     use crate::decoder::bit_stream::TestBitWriter;
     use crate::decoder::pic_queue::{AcquireError, DpbEntry, ProgressivePicPool};
     use crate::decoder::reorder_queue::FrameDpbSnapshot;
@@ -3379,5 +3399,308 @@ mod tests {
         }
         assert_eq!(frames, vec![(55, 55), (111, 222)]);
         dec.uninitialize();
+    }
+
+    fn make_high10_sps(
+        sps_id: u32,
+        chroma_format_idc: u32,
+        bit_depth: u32,
+        mb_w: u32,
+        mb_h: u32,
+        crop: Option<(u32, u32, u32, u32)>,
+    ) -> Vec<u8> {
+        let mut w = TestBitWriter::new();
+        w.write_bits(8, 110); // profile_idc = High 10
+        w.write_bits(8, 0); // constraint flags
+        w.write_bits(8, 31); // level_idc = 3.1
+        w.write_ue(sps_id);
+        w.write_ue(chroma_format_idc);
+        w.write_ue(bit_depth - 8); // bit_depth_luma_minus8
+        w.write_ue(bit_depth - 8); // bit_depth_chroma_minus8
+        w.write_bits(1, 0); // qpprime_y_zero_transform_bypass_flag
+        w.write_bits(1, 0); // seq_scaling_matrix_present_flag
+        w.write_ue(0); // log2_max_frame_num_minus4
+        w.write_ue(2); // pic_order_cnt_type = 2 (no reorder)
+        w.write_ue(1); // max_num_ref_frames
+        w.write_bits(1, 0); // gaps_in_frame_num_value_allowed_flag
+        w.write_ue(mb_w - 1);
+        w.write_ue(mb_h - 1);
+        w.write_bits(1, 1); // frame_mbs_only_flag
+        w.write_bits(1, 1); // direct_8x8_inference_flag
+        if let Some((l, r, t, b)) = crop {
+            w.write_bits(1, 1);
+            w.write_ue(l);
+            w.write_ue(r);
+            w.write_ue(t);
+            w.write_ue(b);
+        } else {
+            w.write_bits(1, 0);
+        }
+        w.write_bits(1, 0); // vui_parameters_present_flag
+        w.into_annexb(0x67)
+    }
+
+    fn make_high10_idr_ipcm(
+        pps_id: u32,
+        idr_pic_id: u32,
+        mb_count: usize,
+        bit_depth: i32,
+        chroma_format_idc: u32,
+        y_val: u16,
+        u_val: u16,
+        v_val: u16,
+    ) -> Vec<u8> {
+        let mut w = TestBitWriter::new();
+        w.write_ue(0); // first_mb_in_slice
+        w.write_ue(2); // I_SLICE
+        w.write_ue(pps_id);
+        w.write_bits(4, 0); // frame_num = 0
+        w.write_ue(idr_pic_id);
+        w.write_bits(2, 0); // no_output_of_prior_pics=0, long_term_reference=0
+        w.write_se(0); // slice_qp_delta
+        for _ in 0..mb_count {
+            w.write_ue(25); // I_PCM
+            w.byte_align_zero();
+            for _ in 0..256 {
+                w.write_bits(bit_depth, u32::from(y_val));
+            }
+            if chroma_format_idc != 0 {
+                for _ in 0..64 {
+                    w.write_bits(bit_depth, u32::from(u_val));
+                }
+                for _ in 0..64 {
+                    w.write_bits(bit_depth, u32::from(v_val));
+                }
+            }
+        }
+        w.into_annexb(0x65)
+    }
+
+    #[test]
+    fn high10_output_api_i010_i009_format_gating_and_stale_handle() {
+        // Test both 10-bit (videoFormatI010, cropped 28x14) and 9-bit (videoFormatI009, 16x16).
+        for (bit_depth, expected_fmt, mb_w, mb_h, crop, exp_w, exp_h, y_val, u_val, v_val) in [
+            (
+                10u32,
+                EVideoFormatType::videoFormatI010 as i32,
+                2u32,
+                1u32,
+                Some((1u32, 1u32, 0u32, 1u32)), // 4:2:0 CropUnit=(2,2) => l=2,r=2,t=0,b=2 => 28x14
+                28i32,
+                14i32,
+                677u16,
+                412u16,
+                789u16,
+            ),
+            (
+                9u32,
+                EVideoFormatType::videoFormatI009 as i32,
+                1u32,
+                1u32,
+                None,
+                16i32,
+                16i32,
+                363u16,
+                201u16,
+                499u16,
+            ),
+        ] {
+            let sps = make_high10_sps(0, 1, bit_depth, mb_w, mb_h, crop);
+            let pps = make_pps(0, 0);
+            let idr = make_high10_idr_ipcm(
+                0,
+                0,
+                (mb_w * mb_h) as usize,
+                bit_depth as i32,
+                1,
+                y_val,
+                u_val,
+                v_val,
+            );
+            let au = concat_nals(&[&sps, &pps, &idr]);
+
+            let mut dec = make_mt_decoder(1, ERROR_CON_IDC::ERROR_CON_DISABLE);
+            let mut info = SBufferInfo::default();
+            assert_eq!(
+                dec.decode_no_delay(Some(&au), &mut info),
+                DECODING_STATE::dsErrorFree
+            );
+            assert_eq!(info.iBufferStatus, 1, "bit_depth={bit_depth}");
+            let sys = *info.UsrData.sys();
+            assert_eq!(sys.iFormat, expected_fmt, "bit_depth={bit_depth}");
+            assert_eq!(sys.iWidth, exp_w);
+            assert_eq!(sys.iHeight, exp_h);
+            assert_eq!(sys.iStride[0] % 2, 0);
+            assert_eq!(sys.iStride[1] % 2, 0);
+            assert!(sys.iStride[0] >= exp_w * 2);
+            assert!(sys.iStride[1] >= (exp_w / 2) * 2);
+
+            // 8-bit accessors must refuse 16-bit formats cleanly.
+            assert!(info.yuv_planes(&dec).is_none());
+            assert_eq!(info.y_rows(&dec).count(), 0);
+            assert_eq!(info.u_rows(&dec).count(), 0);
+            assert_eq!(info.v_rows(&dec).count(), 0);
+            assert!(info.as_source_picture(&dec).is_none());
+
+            // 16-bit plane & row accessors must return exact LSB-aligned samples.
+            let (yp, up, vp) = info.yuv_planes_u16(&dec).expect("u16 planes");
+            let sy = (sys.iStride[0] / 2) as usize;
+            let suv = (sys.iStride[1] / 2) as usize;
+            assert_eq!(yp.len(), (exp_h as usize - 1) * sy + exp_w as usize);
+            assert_eq!(up.len(), (exp_h as usize / 2 - 1) * suv + exp_w as usize / 2);
+            assert_eq!(vp.len(), up.len());
+
+            let y_rows: Vec<&[u16]> = info.y_rows_u16(&dec).collect();
+            let u_rows: Vec<&[u16]> = info.u_rows_u16(&dec).collect();
+            let v_rows: Vec<&[u16]> = info.v_rows_u16(&dec).collect();
+            assert_eq!(y_rows.len(), exp_h as usize);
+            assert_eq!(u_rows.len(), (exp_h / 2) as usize);
+            assert_eq!(v_rows.len(), (exp_h / 2) as usize);
+            for row in y_rows {
+                assert_eq!(row.len(), exp_w as usize);
+                assert!(row.iter().all(|&v| v == y_val));
+            }
+            for row in u_rows {
+                assert_eq!(row.len(), (exp_w / 2) as usize);
+                assert!(row.iter().all(|&v| v == u_val));
+            }
+            for row in v_rows {
+                assert_eq!(row.len(), (exp_w / 2) as usize);
+                assert!(row.iter().all(|&v| v == v_val));
+            }
+
+            // Stale SBufferInfo must return None once the decoder advances / flushes / uninitializes.
+            let stale = info;
+            dec.set_end_of_stream(true);
+            let mut eos_info = SBufferInfo::default();
+            let _ = dec.decode_no_delay(None, &mut eos_info);
+            assert!(stale.yuv_planes_u16(&dec).is_none());
+            assert_eq!(stale.y_rows_u16(&dec).count(), 0);
+
+            dec.uninitialize();
+            assert!(stale.yuv_planes_u16(&dec).is_none());
+        }
+
+        // Reverse check: 8-bit videoFormatI420 must return None / empty for u16 accessors.
+        let sps8 = make_sps(66, 0, 2, 1, 1, 1, None);
+        let pps8 = make_pps(0, 0);
+        let idr8 = make_idr_ipcm(0, 0, None, false, 0, 1, 177);
+        let au8 = concat_nals(&[&sps8, &pps8, &idr8]);
+        let mut dec = make_mt_decoder(1, ERROR_CON_IDC::ERROR_CON_DISABLE);
+        let mut info = SBufferInfo::default();
+        assert_eq!(
+            dec.decode_no_delay(Some(&au8), &mut info),
+            DECODING_STATE::dsErrorFree
+        );
+        assert_eq!(info.iBufferStatus, 1);
+        assert_eq!(
+            info.UsrData.sys().iFormat,
+            EVideoFormatType::videoFormatI420 as i32
+        );
+        assert!(info.yuv_planes(&dec).is_some());
+        assert!(info.yuv_planes_u16(&dec).is_none());
+        assert_eq!(info.y_rows_u16(&dec).count(), 0);
+        assert_eq!(info.u_rows_u16(&dec).count(), 0);
+        assert_eq!(info.v_rows_u16(&dec).count(), 0);
+        dec.uninitialize();
+    }
+
+    #[test]
+    fn midstream_bit_depth_switch_8_10_9_8_st_and_mt() {
+        // 4 consecutive IDRs switching format at BOTH identical (16x16) and changing (32x16) dims:
+        //   AU0: 8-bit 16x16  (Y=71, U=128, V=128)
+        //   AU1: 10-bit 16x16 (Y=711, U=520, V=480) — same resolution, format change!
+        //   AU2: 9-bit 32x16  (Y=333, U=260, V=250) — resolution + format change!
+        //   AU3: 10-bit 16x16 monochrome (Y=888, U=512, V=512) — chroma format change!
+        //   AU4: 8-bit 16x16  (Y=199, U=128, V=128) — back to 8-bit!
+        let au0 = concat_nals(&[
+            &make_sps(66, 0, 2, 1, 1, 1, None),
+            &make_pps(0, 0),
+            &make_idr_ipcm(0, 0, None, false, 0, 1, 71),
+        ]);
+        let au1 = concat_nals(&[
+            &make_high10_sps(1, 1, 10, 1, 1, None),
+            &make_pps(1, 1),
+            &make_high10_idr_ipcm(1, 1, 1, 10, 1, 711, 520, 480),
+        ]);
+        let au2 = concat_nals(&[
+            &make_high10_sps(2, 1, 9, 2, 1, None),
+            &make_pps(2, 2),
+            &make_high10_idr_ipcm(2, 2, 2, 9, 1, 333, 260, 250),
+        ]);
+        let au3 = concat_nals(&[
+            &make_high10_sps(3, 0, 10, 1, 1, None),
+            &make_pps(3, 3),
+            &make_high10_idr_ipcm(3, 3, 1, 10, 0, 888, 0, 0),
+        ]);
+        let au4 = concat_nals(&[
+            &make_sps(66, 0, 2, 1, 1, 1, None),
+            &make_pps(0, 0),
+            &make_idr_ipcm(0, 4, None, false, 0, 1, 199),
+        ]);
+        let aus: [&[u8]; 5] = [&au0, &au1, &au2, &au3, &au4];
+
+        let expected = vec![
+            (EVideoFormatType::videoFormatI420 as i32, 16, 16, 71u16, 128u16, 128u16),
+            (EVideoFormatType::videoFormatI010 as i32, 16, 16, 711u16, 520u16, 480u16),
+            (EVideoFormatType::videoFormatI009 as i32, 32, 16, 333u16, 260u16, 250u16),
+            (EVideoFormatType::videoFormatI010 as i32, 16, 16, 888u16, 512u16, 512u16),
+            (EVideoFormatType::videoFormatI420 as i32, 16, 16, 199u16, 128u16, 128u16),
+        ];
+
+        for threads in [1, 2, 4] {
+            for no_delay in [false, true] {
+                let mut dec = make_mt_decoder(threads, ERROR_CON_IDC::ERROR_CON_DISABLE);
+                let mut got = Vec::new();
+                let mut collect = |dec: &Decoder, info: &SBufferInfo| {
+                    if info.iBufferStatus != 1 {
+                        return;
+                    }
+                    let sys = *info.UsrData.sys();
+                    if sys.iFormat == EVideoFormatType::videoFormatI420 as i32 {
+                        assert!(info.yuv_planes_u16(dec).is_none());
+                        let y = info.y_rows(dec).next().expect("y row")[0] as u16;
+                        let u = info.u_rows(dec).next().expect("u row")[0] as u16;
+                        let v = info.v_rows(dec).next().expect("v row")[0] as u16;
+                        got.push((sys.iFormat, sys.iWidth, sys.iHeight, y, u, v));
+                    } else {
+                        assert!(info.yuv_planes(dec).is_none());
+                        let y = info.y_rows_u16(dec).next().expect("y row u16")[0];
+                        let u = info.u_rows_u16(dec).next().expect("u row u16")[0];
+                        let v = info.v_rows_u16(dec).next().expect("v row u16")[0];
+                        got.push((sys.iFormat, sys.iWidth, sys.iHeight, y, u, v));
+                    }
+                };
+                for au in aus {
+                    let mut info = SBufferInfo::default();
+                    let st = if no_delay {
+                        dec.decode_no_delay(Some(au), &mut info)
+                    } else {
+                        dec.decode(Some(au), &mut info)
+                    };
+                    assert_eq!(st, DECODING_STATE::dsErrorFree, "threads={threads}, no_delay={no_delay}");
+                    collect(&dec, &info);
+                }
+                dec.set_end_of_stream(true);
+                let mut info = SBufferInfo::default();
+                let st = if no_delay {
+                    dec.decode_no_delay(None, &mut info)
+                } else {
+                    dec.decode(None, &mut info)
+                };
+                assert_eq!(st, DECODING_STATE::dsErrorFree);
+                collect(&dec, &info);
+                for _ in 0..dec.frames_remaining() {
+                    let mut finfo = SBufferInfo::default();
+                    assert_eq!(dec.flush(&mut finfo), DECODING_STATE::dsErrorFree);
+                    collect(&dec, &finfo);
+                }
+                assert_eq!(
+                    got, expected,
+                    "format switch mismatch for threads={threads}, no_delay={no_delay}"
+                );
+                dec.uninitialize();
+            }
+        }
     }
 }

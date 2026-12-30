@@ -92,8 +92,6 @@ pub use crate::common::wels_trace::{
     WELS_LOG_DEBUG, WELS_LOG_ERROR, WELS_LOG_INFO, WELS_LOG_WARNING,
 };
 
-pub const videoFormatI420: i32 = 23;
-
 pub use crate::common::macros::{WELS_ABS, WELS_CLIP3, WELS_MIN};
 
 #[inline]
@@ -145,6 +143,7 @@ use crate::decoder::frame_job::{
 };
 pub use crate::decoder::nalu::SAccessUnit;
 use crate::decoder::pic_queue::{AcquireError, DpbEntry, ProgressivePicPool};
+use crate::decoder::progressive_pic::PicFormat;
 use crate::decoder::reorder_queue::{FrameDpbSnapshot, stamp_dst_planes_reader};
 
 #[repr(C)]
@@ -1174,13 +1173,14 @@ pub(crate) fn target_pool_capacity_for_sps(sps: Option<&SSps>, pipeline_threads:
     cap
 }
 
-/// Resolved picture-pool dimensions and target slot count for a sequence boundary.
+/// Resolved picture-pool dimensions, pixel format, and target slot count for a sequence boundary.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct SeqPoolGeometry {
     pub active_sps: Option<SpsRef>,
     pub mb_w: u32,
     pub mb_h: u32,
     pub target_cap: usize,
+    pub format: PicFormat,
 }
 
 /// Resolves the active SPS (via fallback scan across active layers and SPS tables),
@@ -1242,11 +1242,13 @@ pub(crate) fn resolve_seq_pool_geometry(
     }
     let target_cap =
         target_pool_capacity_for_sps(Some(active_sps_val), pCtx.pipeline_threads).max(1) as usize;
+    let format = PicFormat::from_sps(active_sps_val);
     Some(SeqPoolGeometry {
         active_sps: active,
         mb_w,
         mb_h,
         target_cap,
+        format,
     })
 }
 
@@ -1264,8 +1266,8 @@ pub fn SyncPictureResolutionExt(pCtx: &mut SWelsDecoderContext, iWidth: u32, iHe
     let iPicBufSize = GetTargetRefListSize(pCtx);
     pCtx.iPicQueueNumber = iPicBufSize;
     let target_format = active_sps(&pCtx.sSpsPpsCtx, pCtx.active_sps)
-        .map(crate::decoder::progressive_pic::PicFormat::from_sps)
-        .unwrap_or(crate::decoder::progressive_pic::PicFormat::I420_8BIT);
+        .map(PicFormat::from_sps)
+        .unwrap_or(PicFormat::I420_8BIT);
 
     // `WelsRequestMem` (`decoder.cpp`). The caller (`AllocPicBuffOnNewSeqBegin`)
     // has already run `WelsResetRefPic`, so the reference lists are clear of the
@@ -1508,11 +1510,11 @@ pub(crate) fn finish_frame_construction_common(
     pCtx.iTotalNumMbRec = 0;
 
     pDstInfo.uiOutYuvTimeStamp = entry.timestamp;
-    pDstInfo.UsrData.sys_mut().iFormat = videoFormatI420;
+    pDstInfo.UsrData.sys_mut().iFormat = entry.pic.format().video_format() as i32;
     pDstInfo.UsrData.sys_mut().iWidth = kiActualWidth;
     pDstInfo.UsrData.sys_mut().iHeight = kiActualHeight;
-    pDstInfo.UsrData.sys_mut().iStride[0] = entry.pic.linesize(0);
-    pDstInfo.UsrData.sys_mut().iStride[1] = entry.pic.linesize(1);
+    pDstInfo.UsrData.sys_mut().iStride[0] = entry.pic.byte_stride(0);
+    pDstInfo.UsrData.sys_mut().iStride[1] = entry.pic.byte_stride(1);
     if stamp_planes {
         let out_ref = stamp_dst_planes_reader(&entry.pic, &crop, ppDst, pDstInfo);
         pCtx.last_output_pic = out_ref;
@@ -3794,10 +3796,15 @@ pub fn CheckNewSeqBeginAndUpdateActiveLayerSps(pCtx: &mut SWelsDecoderContext) -
             if let Some(sps) = sps_of(&pCtx.sSpsPpsCtx, pTmpLayerSps[i]) {
                 let w = (sps.iMbWidth << 4) as i32;
                 let h = (sps.iMbHeight << 4) as i32;
+                let fmt_changed = pCtx
+                    .pPicBuff
+                    .as_deref()
+                    .is_some_and(|pool| pool.format() != PicFormat::from_sps(sps));
                 if w > pCtx.iImgWidthInPixel
                     || h > pCtx.iImgHeightInPixel
                     || w > pCtx.iPicWidthReq
                     || h > pCtx.iPicHeightReq
+                    || fmt_changed
                 {
                     bNewSeq = true;
                 }
@@ -4555,6 +4562,9 @@ pub fn DecodeCurrentAccessUnit(
                         .filter(|(sps, _)| {
                             sps.iMbWidth == pSh.iMbWidth as u32
                                 && sps.iMbHeight == pSh.iMbHeight as u32
+                                && pCtx.inline_partial.as_ref().is_some_and(|p| {
+                                    p.entry.pic.format() == PicFormat::from_sps(sps)
+                                })
                         })
                 } else {
                     None

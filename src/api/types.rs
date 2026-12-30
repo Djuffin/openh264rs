@@ -79,6 +79,12 @@ pub enum EVideoFormatType {
     videoFormatYV12 = 24,
     videoFormatInternal = 25,
     videoFormatNV12 = 26,
+    /// Planar 10-bit 4:2:0 YUV (`u16` native-endian, LSB-aligned `[0..=1023]`,
+    /// byte stride `iStride[k] == sample_stride * 2`).
+    videoFormatI010 = 27,
+    /// Planar 9-bit 4:2:0 YUV (`u16` native-endian, LSB-aligned `[0..=511]`,
+    /// byte stride `iStride[k] == sample_stride * 2`).
+    videoFormatI009 = 28,
     videoFormatVFlip = -0x80000000i32,
 }
 
@@ -1332,9 +1338,13 @@ impl Default for SBufferInfo {
 }
 
 impl SBufferInfo {
-    /// Returns the strided `(y, u, v)` plane byte slices when `iBufferStatus == 1`
-    /// and plane pointers and dimensions match the most recent frame emitted by `dec`,
-    /// or `None` otherwise, borrowing the owning [`Decoder`](crate::api::decoder::Decoder).
+    /// Returns the strided `(y, u, v)` 8-bit plane byte slices when
+    /// `iBufferStatus == 1`, `iFormat == videoFormatI420`, and plane pointers
+    /// and dimensions match the most recent frame emitted by `dec`, or `None`
+    /// otherwise, borrowing the owning [`Decoder`](crate::api::decoder::Decoder).
+    ///
+    /// For 9-bit or 10-bit output (`videoFormatI009` / `videoFormatI010`), this
+    /// returns `None`; use [`Self::yuv_planes_u16`] instead.
     ///
     /// Each slice spans from the first pixel of row 0 to the last active pixel of
     /// the final row (`(height - 1) * stride + width`).
@@ -1351,6 +1361,9 @@ impl SBufferInfo {
             return None;
         }
         let sys = &self.UsrData.sSystemBuffer;
+        if sys.iFormat != EVideoFormatType::videoFormatI420 as i32 {
+            return None;
+        }
         let w = usize::try_from(sys.iWidth).ok()?;
         let h = usize::try_from(sys.iHeight).ok()?;
         let sy = usize::try_from(sys.iStride[0]).ok()?;
@@ -1374,9 +1387,66 @@ impl SBufferInfo {
         dec.slice_yuv_planes(&self.pDst, y_len, uv_len)
     }
 
-    /// Iterates over the active pixel rows (`iWidth` bytes each) of the Y plane
-    /// when `iBufferStatus == 1` (empty iterator otherwise), borrowing the owning
-    /// [`Decoder`](crate::api::decoder::Decoder).
+    /// Returns the strided `(y, u, v)` plane `u16` sample slices when
+    /// `iBufferStatus == 1`, `iFormat` is a 16-bit planar YUV format
+    /// (`videoFormatI010` or `videoFormatI009`), and plane pointers and
+    /// dimensions match the most recent frame emitted by `dec`, or `None`
+    /// otherwise, borrowing the owning [`Decoder`](crate::api::decoder::Decoder).
+    ///
+    /// Samples are native-endian, LSB-aligned (`0..=1023` for `videoFormatI010`,
+    /// `0..=511` for `videoFormatI009`). `UsrData.sys().iStride` is reported in
+    /// **bytes** (`sample_stride * 2`), while each returned slice is indexed in
+    /// `u16` samples and spans `(height - 1) * (stride_bytes / 2) + width`
+    /// samples.
+    ///
+    /// Valid only until the next decode/flush/uninitialize call on `dec`; a stale
+    /// `SBufferInfo` from an earlier call returns `None` once `dec` advances to
+    /// another DPB slot or produces no output (`iBufferStatus == 0`).
+    #[inline]
+    pub fn yuv_planes_u16<'a>(
+        &self,
+        dec: &'a crate::api::decoder::Decoder,
+    ) -> Option<(&'a [u16], &'a [u16], &'a [u16])> {
+        if self.iBufferStatus != 1 {
+            return None;
+        }
+        let sys = &self.UsrData.sSystemBuffer;
+        if sys.iFormat != EVideoFormatType::videoFormatI010 as i32
+            && sys.iFormat != EVideoFormatType::videoFormatI009 as i32
+        {
+            return None;
+        }
+        let w = usize::try_from(sys.iWidth).ok()?;
+        let h = usize::try_from(sys.iHeight).ok()?;
+        let sy_bytes = usize::try_from(sys.iStride[0]).ok()?;
+        let suv_bytes = usize::try_from(sys.iStride[1]).ok()?;
+        if !sy_bytes.is_multiple_of(2) || !suv_bytes.is_multiple_of(2) {
+            return None;
+        }
+        let sy = sy_bytes / 2;
+        let suv = suv_bytes / 2;
+        let uv_w = w / 2;
+        let uv_h = h / 2;
+        if w == 0
+            || h == 0
+            || uv_w == 0
+            || uv_h == 0
+            || sy < w
+            || suv < uv_w
+            || self.pDst[0].is_null()
+            || self.pDst[1].is_null()
+            || self.pDst[2].is_null()
+        {
+            return None;
+        }
+        let y_len = (h - 1).checked_mul(sy)?.checked_add(w)?;
+        let uv_len = (uv_h - 1).checked_mul(suv)?.checked_add(uv_w)?;
+        dec.slice_yuv_planes_u16(&self.pDst, y_len, uv_len)
+    }
+
+    /// Iterates over the active 8-bit pixel rows (`iWidth` bytes each) of the Y plane
+    /// when `iBufferStatus == 1` and `iFormat == videoFormatI420` (empty iterator
+    /// otherwise), borrowing the owning [`Decoder`](crate::api::decoder::Decoder).
     #[inline]
     pub fn y_rows<'a>(
         &self,
@@ -1390,9 +1460,9 @@ impl SBufferInfo {
         (0..if plane.is_empty() { 0 } else { h }).map(move |row| &plane[row * sy..row * sy + w])
     }
 
-    /// Iterates over the active pixel rows (`iWidth / 2` bytes each) of the U plane
-    /// when `iBufferStatus == 1` (empty iterator otherwise), borrowing the owning
-    /// [`Decoder`](crate::api::decoder::Decoder).
+    /// Iterates over the active 8-bit pixel rows (`iWidth / 2` bytes each) of the U plane
+    /// when `iBufferStatus == 1` and `iFormat == videoFormatI420` (empty iterator
+    /// otherwise), borrowing the owning [`Decoder`](crate::api::decoder::Decoder).
     #[inline]
     pub fn u_rows<'a>(
         &self,
@@ -1407,9 +1477,9 @@ impl SBufferInfo {
             .map(move |row| &plane[row * suv..row * suv + uv_w])
     }
 
-    /// Iterates over the active pixel rows (`iWidth / 2` bytes each) of the V plane
-    /// when `iBufferStatus == 1` (empty iterator otherwise), borrowing the owning
-    /// [`Decoder`](crate::api::decoder::Decoder).
+    /// Iterates over the active 8-bit pixel rows (`iWidth / 2` bytes each) of the V plane
+    /// when `iBufferStatus == 1` and `iFormat == videoFormatI420` (empty iterator
+    /// otherwise), borrowing the owning [`Decoder`](crate::api::decoder::Decoder).
     #[inline]
     pub fn v_rows<'a>(
         &self,
@@ -1424,9 +1494,60 @@ impl SBufferInfo {
             .map(move |row| &plane[row * suv..row * suv + uv_w])
     }
 
-    /// Borrows this decoded frame as a [`SourcePicture`] suitable for passing to
+    /// Iterates over the active `u16` pixel rows (`iWidth` samples each) of the Y plane
+    /// when `iBufferStatus == 1` and `iFormat` is `videoFormatI010` or `videoFormatI009`
+    /// (empty iterator otherwise), borrowing the owning [`Decoder`](crate::api::decoder::Decoder).
+    #[inline]
+    pub fn y_rows_u16<'a>(
+        &self,
+        dec: &'a crate::api::decoder::Decoder,
+    ) -> impl Iterator<Item = &'a [u16]> {
+        let sys = &self.UsrData.sSystemBuffer;
+        let w = usize::try_from(sys.iWidth).unwrap_or(0);
+        let h = usize::try_from(sys.iHeight).unwrap_or(0);
+        let sy = usize::try_from(sys.iStride[0]).unwrap_or(0) / 2;
+        let plane = self.yuv_planes_u16(dec).map(|(y, _, _)| y).unwrap_or(&[]);
+        (0..if plane.is_empty() { 0 } else { h }).map(move |row| &plane[row * sy..row * sy + w])
+    }
+
+    /// Iterates over the active `u16` pixel rows (`iWidth / 2` samples each) of the U plane
+    /// when `iBufferStatus == 1` and `iFormat` is `videoFormatI010` or `videoFormatI009`
+    /// (empty iterator otherwise), borrowing the owning [`Decoder`](crate::api::decoder::Decoder).
+    #[inline]
+    pub fn u_rows_u16<'a>(
+        &self,
+        dec: &'a crate::api::decoder::Decoder,
+    ) -> impl Iterator<Item = &'a [u16]> {
+        let sys = &self.UsrData.sSystemBuffer;
+        let uv_w = usize::try_from(sys.iWidth).unwrap_or(0) / 2;
+        let uv_h = usize::try_from(sys.iHeight).unwrap_or(0) / 2;
+        let suv = usize::try_from(sys.iStride[1]).unwrap_or(0) / 2;
+        let plane = self.yuv_planes_u16(dec).map(|(_, u, _)| u).unwrap_or(&[]);
+        (0..if plane.is_empty() { 0 } else { uv_h })
+            .map(move |row| &plane[row * suv..row * suv + uv_w])
+    }
+
+    /// Iterates over the active `u16` pixel rows (`iWidth / 2` samples each) of the V plane
+    /// when `iBufferStatus == 1` and `iFormat` is `videoFormatI010` or `videoFormatI009`
+    /// (empty iterator otherwise), borrowing the owning [`Decoder`](crate::api::decoder::Decoder).
+    #[inline]
+    pub fn v_rows_u16<'a>(
+        &self,
+        dec: &'a crate::api::decoder::Decoder,
+    ) -> impl Iterator<Item = &'a [u16]> {
+        let sys = &self.UsrData.sSystemBuffer;
+        let uv_w = usize::try_from(sys.iWidth).unwrap_or(0) / 2;
+        let uv_h = usize::try_from(sys.iHeight).unwrap_or(0) / 2;
+        let suv = usize::try_from(sys.iStride[1]).unwrap_or(0) / 2;
+        let plane = self.yuv_planes_u16(dec).map(|(_, _, v)| v).unwrap_or(&[]);
+        (0..if plane.is_empty() { 0 } else { uv_h })
+            .map(move |row| &plane[row * suv..row * suv + uv_w])
+    }
+
+    /// Borrows this decoded 8-bit I420 frame as a [`SourcePicture`] suitable for passing to
     /// [`crate::api::encoder::Encoder::encode_frame`], or returns `None` if
-    /// `iBufferStatus != 1`, borrowing the owning [`Decoder`](crate::api::decoder::Decoder).
+    /// `iBufferStatus != 1` or `iFormat != videoFormatI420`, borrowing the owning
+    /// [`Decoder`](crate::api::decoder::Decoder).
     #[inline]
     pub fn as_source_picture<'a>(
         &self,

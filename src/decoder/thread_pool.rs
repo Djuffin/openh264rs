@@ -79,6 +79,7 @@ use crate::decoder::nalu::{
 };
 use crate::decoder::parameter_sets::SPosOffset;
 use crate::decoder::pic_queue::{AcquireError, DpbEntry};
+use crate::decoder::progressive_pic::PicFormat;
 use crate::decoder::reorder_queue::FrameDpbSnapshot;
 use crate::decoder::slice::SSliceHeader;
 use crate::split_annexb_units;
@@ -801,10 +802,15 @@ impl MtPipeline {
             if let Some(sps) = sps_of(&ctx.sSpsPpsCtx, tmp_layer_sps[i]) {
                 let w = (sps.iMbWidth << 4) as i32;
                 let h = (sps.iMbHeight << 4) as i32;
+                let fmt_changed = ctx
+                    .pPicBuff
+                    .as_deref()
+                    .is_some_and(|pool| pool.format() != PicFormat::from_sps(sps));
                 if w > ctx.iImgWidthInPixel
                     || h > ctx.iImgHeightInPixel
                     || w > ctx.iPicWidthReq
                     || h > ctx.iPicHeightReq
+                    || fmt_changed
                 {
                     new_seq = true;
                 }
@@ -841,9 +847,11 @@ impl MtPipeline {
         let req_w_px = (geom.mb_w << 4) as i32;
         let req_h_px = (geom.mb_h << 4) as i32;
         let cur_cap = ctx.pPicBuff.as_deref().map_or(0, |p| p.capacity());
+        let cur_fmt = ctx.pPicBuff.as_deref().map(|p| p.format());
         req_w_px != ctx.iImgWidthInPixel
             || req_h_px != ctx.iImgHeightInPixel
             || cur_cap != geom.target_cap
+            || cur_fmt != Some(geom.format)
     }
 
     /// Drains all in-flight worker frames strictly in FIFO order, pushing any
@@ -1404,6 +1412,7 @@ impl MtPipeline {
             if ctx.bNewSeqBegin {
                 if !self.in_flight.is_empty() && {
                     let cur_cap = ctx.pPicBuff.as_deref().map_or(0, |p| p.capacity());
+                    let cur_fmt = ctx.pPicBuff.as_deref().map(|p| p.format());
                     let geom_mismatch = ctx.access_unit.as_deref().is_none_or(|au| {
                         resolve_seq_pool_geometry(
                             ctx,
@@ -1419,6 +1428,7 @@ impl MtPipeline {
                             req_w_px != ctx.iImgWidthInPixel
                                 || req_h_px != ctx.iImgHeightInPixel
                                 || cur_cap != geom.target_cap
+                                || cur_fmt != Some(geom.format)
                         })
                     });
                     !ctx.bHaveGotMemory || ctx.pPicBuff.is_none() || geom_mismatch
@@ -1702,7 +1712,10 @@ impl MtPipeline {
                     need_drain_and_inline = true;
                     break;
                 };
-                if sps.iMbWidth != pSh.iMbWidth as u32 || sps.iMbHeight != pSh.iMbHeight as u32 {
+                if sps.iMbWidth != pSh.iMbWidth as u32
+                    || sps.iMbHeight != pSh.iMbHeight as u32
+                    || entry.pic.format() != PicFormat::from_sps(&sps)
+                {
                     need_drain_and_inline = true;
                     break;
                 }

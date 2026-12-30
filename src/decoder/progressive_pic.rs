@@ -121,6 +121,22 @@ impl PicFormat {
     pub const fn neutral_chroma(self) -> u16 {
         1u16 << (self.bit_depth_chroma - 1)
     }
+
+    /// Output [`EVideoFormatType`](crate::api::types::EVideoFormatType) for this picture format.
+    #[inline]
+    pub const fn video_format(self) -> crate::api::types::EVideoFormatType {
+        match self.bit_depth_luma {
+            9 => crate::api::types::EVideoFormatType::videoFormatI009,
+            10 => crate::api::types::EVideoFormatType::videoFormatI010,
+            _ => crate::api::types::EVideoFormatType::videoFormatI420,
+        }
+    }
+
+    /// Storage bytes per sample element (`1` for 8-bit, `2` for >8-bit).
+    #[inline]
+    pub const fn sample_bytes(self) -> i32 {
+        if self.is_high_bit_depth() { 2 } else { 1 }
+    }
 }
 
 /// Read-only full-plane band view dispatched by storage bit depth.
@@ -257,6 +273,12 @@ impl PicHeader {
     #[inline]
     pub fn linesize(&self, plane: usize) -> i32 {
         self.planes[plane].stride as i32
+    }
+
+    /// Row stride in **bytes** for `plane` (`linesize(plane) * format.sample_bytes()`).
+    #[inline]
+    pub fn byte_stride(&self, plane: usize) -> i32 {
+        self.linesize(plane) * self.format.sample_bytes()
     }
 
     #[inline]
@@ -1213,8 +1235,19 @@ impl PicReader {
     }
 
     #[inline]
+    pub fn format(&self) -> PicFormat {
+        self.pic().format()
+    }
+
+    #[inline]
     pub fn linesize(&self, plane: usize) -> i32 {
         self.pic().linesize(plane)
+    }
+
+    /// Row stride in **bytes** for `plane`.
+    #[inline]
+    pub fn byte_stride(&self, plane: usize) -> i32 {
+        self.pic().byte_stride(plane)
     }
 
     #[inline]

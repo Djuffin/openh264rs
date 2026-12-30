@@ -136,10 +136,6 @@ pub fn stamp_dst_planes_reader(
         if !pic.has_planes() {
             return None;
         }
-        let slices = pic.finalized_planes()?;
-        if slices.iter().any(|s| s.is_empty()) {
-            return None;
-        }
 
         let sys = dst_info.UsrData.sys();
         let w = usize::try_from(sys.iWidth).ok()?;
@@ -181,11 +177,36 @@ pub fn stamp_dst_planes_reader(
 
         let y_ext = (h - 1).checked_mul(stride0)?.checked_add(w)?;
         let uv_ext = (uv_h - 1).checked_mul(stride1)?.checked_add(uv_w)?;
-        let ptrs = [
-            slices[0].get(off0..off0.checked_add(y_ext)?)?.as_ptr(),
-            slices[1].get(off1..off1.checked_add(uv_ext)?)?.as_ptr(),
-            slices[2].get(off2..off2.checked_add(uv_ext)?)?.as_ptr(),
-        ];
+        let ptrs = if let Some(slices) = pic.finalized_planes() {
+            if slices.iter().any(|s| s.is_empty()) {
+                return None;
+            }
+            [
+                slices[0].get(off0..off0.checked_add(y_ext)?)?.as_ptr(),
+                slices[1].get(off1..off1.checked_add(uv_ext)?)?.as_ptr(),
+                slices[2].get(off2..off2.checked_add(uv_ext)?)?.as_ptr(),
+            ]
+        } else if let Some(slices) = pic.finalized_planes_u16() {
+            if slices.iter().any(|s| s.is_empty()) {
+                return None;
+            }
+            [
+                slices[0]
+                    .get(off0..off0.checked_add(y_ext)?)?
+                    .as_ptr()
+                    .cast::<u8>(),
+                slices[1]
+                    .get(off1..off1.checked_add(uv_ext)?)?
+                    .as_ptr()
+                    .cast::<u8>(),
+                slices[2]
+                    .get(off2..off2.checked_add(uv_ext)?)?
+                    .as_ptr()
+                    .cast::<u8>(),
+            ]
+        } else {
+            return None;
+        };
         Some((ptrs, [off0, off1, off2]))
     };
 
@@ -492,6 +513,69 @@ mod miri_tests {
             assert_eq!(info.pDst, [std::ptr::null(); 3]);
             assert_eq!(info.iBufferStatus, 0);
         }
+    }
+
+    #[test]
+    fn stamp_dst_planes_reader_high_bit_depth_crop() {
+        use crate::decoder::progressive_pic::{PicFormat, PicPlanesMut};
+
+        let fmt10 = PicFormat {
+            bit_depth_luma: 10,
+            bit_depth_chroma: 10,
+            chroma_format_idc: 1,
+        };
+        let mut pic =
+            ProgressivePic::try_new_with_format(32, 32, false, fmt10).expect("alloc 10-bit");
+        let (mut writer, reader) = ProgressivePic::open(&mut pic, 7, true).expect("open");
+        if let PicPlanesMut::Bit16(mut bands) = writer.tail_planes_mut_any() {
+            // Paint a distinct sample at cropped origin (4, 2) luma and (2, 1) chroma.
+            let y_stride = bands[0].stride();
+            let y_orig = bands[0].biased_origin() as usize;
+            let uv_stride = bands[1].stride();
+            let u_orig = bands[1].biased_origin() as usize;
+            let v_orig = bands[2].biased_origin() as usize;
+            bands[0].buf_mut()[y_orig + 2 * y_stride + 4] = 913;
+            bands[0].buf_mut()[y_orig + 31 * y_stride + 31] = 1023;
+            bands[1].buf_mut()[u_orig + uv_stride + 2] = 611;
+            bands[2].buf_mut()[v_orig + uv_stride + 2] = 409;
+            assert!(y_stride >= 32 && uv_stride >= 16);
+        } else {
+            panic!("expected Bit16 planes");
+        }
+        writer.finish();
+
+        let crop = SPosOffset {
+            iLeftOffset: 4,
+            iTopOffset: 2,
+            iRightOffset: 0,
+            iBottomOffset: 0,
+        };
+        let mut pp_dst = [std::ptr::null(); 3];
+        let mut info = SBufferInfo::default();
+        info.iBufferStatus = 1;
+        info.UsrData.sys_mut().iWidth = 28;
+        info.UsrData.sys_mut().iHeight = 30;
+        let handle =
+            stamp_dst_planes_reader(&reader, &crop, &mut pp_dst, &mut info).expect("10-bit handle");
+        assert!(!pp_dst[0].is_null());
+        assert_eq!(info.pDst, pp_dst);
+        assert!(handle.pic.finalized_planes().is_none());
+        let planes = handle.pic.finalized_planes_u16().expect("u16 planes");
+        assert_eq!(planes[0][handle.offsets[0]], 913);
+        assert_eq!(planes[1][handle.offsets[1]], 611);
+        assert_eq!(planes[2][handle.offsets[2]], 409);
+
+        // Odd monochrome crop (15x15 out of 32x32) also stamps safely.
+        let mono_crop = SPosOffset {
+            iLeftOffset: 1,
+            iTopOffset: 1,
+            iRightOffset: 16,
+            iBottomOffset: 16,
+        };
+        info.iBufferStatus = 1;
+        info.UsrData.sys_mut().iWidth = 15;
+        info.UsrData.sys_mut().iHeight = 15;
+        assert!(stamp_dst_planes_reader(&reader, &mono_crop, &mut pp_dst, &mut info).is_some());
     }
 }
 
